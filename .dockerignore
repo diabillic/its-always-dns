@@ -1,0 +1,5 @@
+*
+!requirements.txt
+!its_always_dns/
+**/__pycache__
+**/*.pyc

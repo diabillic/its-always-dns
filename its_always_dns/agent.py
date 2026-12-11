@@ -1,0 +1,317 @@
+"""Main agent loop, source health tracking, durable Discord outbox, and read-only MCP bus."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any
+
+from .bus import BusTool, Runtime, schema
+from .config import Config
+from .correlator import AUTHOR, Correlator
+from .findings import Finding
+from .models import Signal, SourceResult
+from .notice import ICONS, Message, Outbox, Section
+from .state import State
+
+log = logging.getLogger("its_always_dns")
+
+TICK = 5
+FLUSH_RETRY_SECONDS = 60
+AVATAR = ICONS.format("cloudflare")
+
+
+class Agent:
+    def __init__(
+        self,
+        cfg: Config,
+        state: State,
+        outbox: Outbox,
+        collectors: list[Any],
+        correlator: Correlator | None = None,
+        runtime: Runtime | None = None,
+    ):
+        self.cfg = cfg
+        self.state = state
+        self.outbox = outbox
+        self.collectors = collectors
+        self.correlator = correlator or Correlator(cfg, state)
+        self.runtime = runtime or Runtime("its-always-dns")
+        self.lock = threading.RLock()
+        self._last_poll = 0.0
+        self._next_flush_at = 0.0
+
+    # --- Durable Discord outbox (survives Discord outages and container restarts) ---
+
+    def say(self, msg: Message) -> None:
+        self.state["pending"].setdefault("messages", []).append({
+            "title": msg.title,
+            "level": msg.level,
+            "footer": msg.footer,
+            "sections": [
+                {"heading": s.heading, "lines": s.lines, "note": s.note, "bullets": s.bullets}
+                for s in msg.sections
+            ],
+        })
+        self.state.save()
+
+    def flush(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if now < self._next_flush_at:
+            return
+        while True:
+            with self.lock:
+                queue = self.state["pending"].get("messages", [])
+                if not queue:
+                    return
+                m = dict(queue[0])
+            msg = Message(
+                m["title"],
+                m["level"],
+                [Section(**s) for s in m["sections"]],
+                AUTHOR,
+                footer=m.get("footer") or "",
+            )
+            if not self.outbox.send(msg):
+                self._next_flush_at = now + FLUSH_RETRY_SECONDS
+                return
+            self._next_flush_at = 0.0
+            with self.lock:
+                queue = self.state["pending"].get("messages", [])
+                if queue:
+                    queue.pop(0)
+                    self.state.save()
+
+    def problem(self, key: str, title: str, lines: list[str]) -> None:
+        known = self.state["problems"]
+        if known.get(key) != title:
+            known[key] = title
+            self.say(Message(f"❌ {title}", "error", [Section("", lines, bullets=False)], AUTHOR))
+
+    def clear_problem(self, key: str) -> None:
+        title = self.state["problems"].pop(key, None)
+        if title:
+            self.say(Message(f"✅ Resolved: {title}", "ok", [], AUTHOR))
+
+    # --- Poll cycle ---
+
+    def cycle(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        self.flush(now=now)
+
+        all_signals: list[Signal] = []
+        results: list[tuple[Any, SourceResult]] = []
+        unavailable_sources: set[str] = set()
+        unavailable_targets: set[str] = set()
+        for col in self.collectors:
+            try:
+                res = col.poll(now=now)
+            except Exception as exc:
+                msg = f"{type(exc).__name__}: {exc}"
+                log.exception("Collector %s raised unexpectedly", getattr(col, "name", col))
+                res = SourceResult(source=getattr(col, "name", "unknown"), ok=False, error=msg)
+            results.append((col, res))
+            if not res.disabled:
+                # Retain signals from healthy feeds even if statuspage hit bulk_failed
+                all_signals.extend(res.signals)
+                if res.source == "statuspage":
+                    for slug in res.feed_errors:
+                        unavailable_targets.add(f"svc:{slug}")
+                    if not res.ok and not res.feed_ok:
+                        unavailable_sources.add("statuspage")
+                elif not res.ok:
+                    unavailable_sources.add(res.source)
+
+        with self.lock:
+            self._last_poll = now
+            for col, res in results:
+                self._track_source(col, res, now)
+
+            baseline_only = not bool(self.state["meta"].get("initialized"))
+            msg = self.correlator.process(
+                all_signals,
+                now=now,
+                baseline_only=baseline_only,
+                unavailable_sources=unavailable_sources,
+                unavailable_targets=unavailable_targets,
+            )
+            if baseline_only:
+                self.state["meta"]["initialized"] = True
+            if msg is not None:
+                self.say(msg)
+
+            self.state.save()
+            self._record_runtime()
+
+        self.flush(now=now)
+
+    def _track_source(self, col: Any, res: SourceResult, now: float) -> None:
+        sources = self.state["sources"]
+        entry = sources.setdefault(res.source, {
+            "status": "unknown",
+            "last_ok_at": None,
+            "failing_since": None,
+            "consecutive_errors": 0,
+            "last_error": "",
+            "items_checked": 0,
+            "failing_feeds": {},
+        })
+        entry["items_checked"] = res.items_checked
+
+        if res.disabled:
+            entry["status"] = "disabled"
+            entry["last_error"] = ""
+            entry["failing_since"] = None
+            entry["consecutive_errors"] = 0
+            self.clear_problem(f"auth:{res.source}")
+            self.clear_problem(f"source:{res.source}")
+            return
+
+        # Immediate single alert for Radar auth rejection (don't wait 2 h)
+        if getattr(col, "auth_failed", False):
+            entry["status"] = "error"
+            entry["last_error"] = res.error
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors") or 0) + 1
+            self.problem(f"auth:{res.source}", "Cloudflare Radar token rejected", [res.error])
+            return
+
+        stale_sec = self.cfg.source_stale_minutes * 60
+        if res.ok:
+            entry["last_ok_at"] = now
+            entry["failing_since"] = None
+            entry["consecutive_errors"] = 0
+            entry["last_error"] = ""
+            self.clear_problem(f"auth:{res.source}")
+            self.clear_problem(f"source:{res.source}")
+        else:
+            entry["consecutive_errors"] = int(entry.get("consecutive_errors") or 0) + 1
+            entry["last_error"] = res.error
+            if not entry.get("failing_since"):
+                entry["failing_since"] = now
+            entry["status"] = "error"
+            if (now - entry["failing_since"]) >= stale_sec:
+                self.problem(
+                    f"source:{res.source}",
+                    f"{res.source} unreachable for {self.cfg.source_stale_minutes} min",
+                    [res.error or "No error detail"],
+                )
+            return
+
+        # Per-feed tracking for status_pages (24 h single-feed stale alert)
+        feed_stale_sec = self.cfg.feed_stale_hours * 3600
+        failing_feeds: dict[str, dict[str, Any]] = entry.setdefault("failing_feeds", {})
+        for slug in res.feed_ok:
+            if slug in failing_feeds:
+                del failing_feeds[slug]
+            self.clear_problem(f"feed:{slug}")
+        for slug, err in res.feed_errors.items():
+            fmeta = failing_feeds.setdefault(slug, {"since": now, "error": err})
+            fmeta["error"] = err
+            if (now - fmeta["since"]) >= feed_stale_sec:
+                self.problem(
+                    f"feed:{slug}",
+                    f"Status feed '{slug}' failing for {self.cfg.feed_stale_hours} h",
+                    [f"Last error: {err}", "Feed URL or response format may have changed."],
+                )
+
+        entry["status"] = "degraded" if failing_feeds else "ok"
+
+    def _record_runtime(self) -> None:
+        findings = [Finding(k, v, "error") for k, v in self.state["problems"].items()]
+        for inc in self.correlator.active_outages():
+            if not inc.get("baselined"):
+                findings.append(Finding(
+                    f"outage:{inc['target_key']}",
+                    f"{inc['label']}: {inc['summary']}",
+                    inc.get("severity", "warning"),
+                ))
+        self.runtime.record(findings, None)
+
+    def _due(self, now: float) -> bool:
+        return self._last_poll == 0.0 or (now - self._last_poll) >= self.cfg.poll_seconds
+
+    def tick(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        woke = self.runtime.wake.is_set()
+        if woke:
+            self.runtime.wake.clear()
+        if woke or self._due(now):
+            self.cycle(now=now)
+        else:
+            self.flush(now=now)
+
+    def run(self) -> None:
+        from . import health
+        within = max(300, self.cfg.poll_seconds * 3)
+        while True:
+            health.beat("poll", within)
+            try:
+                self.tick()
+            except Exception:
+                log.exception("Poll tick failed")
+            self.runtime.wake.wait(TICK)
+
+    # --- Read-only MCP bus helpers & tools ---
+
+    def get_active_outages(self) -> dict[str, Any]:
+        with self.lock:
+            active = self.correlator.active_outages()
+            return {"active": active, "count": len(active), "problems": list(self.state["problems"].values())}
+
+    def get_history(self, hours: int | None = 24) -> dict[str, Any]:
+        span = 24 if hours is None else max(1, min(int(hours), 720))
+        with self.lock:
+            items = self.correlator.history(hours=span)
+            return {"hours": span, "history": items, "count": len(items)}
+
+    def get_sources(self) -> dict[str, Any]:
+        with self.lock:
+            return {"sources": {k: dict(v) for k, v in self.state["sources"].items()}}
+
+    def get_watchlist(self) -> dict[str, Any]:
+        feeds = []
+        queries = []
+        for col in self.collectors:
+            if col.name == "statuspage" and hasattr(col, "watchlist"):
+                feeds = col.watchlist()
+            elif col.name == "bluesky" and hasattr(col, "watchlist"):
+                queries = col.watchlist()
+        return {
+            "status_pages": feeds,
+            "watch_asns": {str(k): v for k, v in sorted(self.cfg.watch_asns.items())},
+            "bluesky_queries": queries,
+            "status_min_impact": self.cfg.status_min_impact,
+        }
+
+    def tools(self) -> list[BusTool]:
+        return self.runtime.common_tools(check_is_destructive=False) + [
+            BusTool(
+                "outage_active",
+                "Active emerging and confirmed major internet, cloud, ISP, and SaaS outages tracked by It's always DNS. Read-only.",
+                schema(),
+                self.get_active_outages,
+                read_only=True,
+            ),
+            BusTool(
+                "outage_history",
+                "Recent resolved outages tracked by It's always DNS over the last N hours (default 24, max 720). Read-only.",
+                schema({"hours": {"type": "integer", "description": "Lookback window in hours (default 24)."}}),
+                lambda hours=24: self.get_history(hours=hours),
+                read_only=True,
+            ),
+            BusTool(
+                "outage_sources",
+                "Health, last poll time, and error status for all four outage collectors (statuspage, radar, ioda, bluesky). Read-only.",
+                schema(),
+                self.get_sources,
+                read_only=True,
+            ),
+            BusTool(
+                "outage_watchlist",
+                "Configured status pages, watched US ISP and global cloud/CDN ASNs, and Bluesky spike queries. Read-only.",
+                schema(),
+                self.get_watchlist,
+                read_only=True,
+            ),
+        ]

@@ -1,0 +1,89 @@
+name: test-and-deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-its-always-dns
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit tests
+        run: |
+          python -m pip install -q -r requirements.txt pytest
+          python -m pytest -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the image
+        run: docker build --pull --build-arg PATCHED_AT="$(date -u +%s)" --build-arg REVISION="$GITHUB_SHA" -t its-always-dns:ci .
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AGENT_HOST != ''
+    runs-on: ${{ vars.PRIORITY == 'low' && fromJSON('["self-hosted", "low-priority"]') || fromJSON('["self-hosted", "proxmox"]') }}
+    env:
+      AGENT_HOST: ${{ vars.AGENT_HOST }}
+      AGENT_NAME: its-always-dns
+      PRIORITY: ${{ vars.PRIORITY }}
+      BUS_HOST_PORT: ${{ vars.BUS_HOST_PORT }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Render agent.env
+        env:
+          ALERT_RELAY_URL: ${{ vars.ALERT_RELAY_URL }}
+          ALERT_TOKEN: ${{ secrets.ALERT_TOKEN }}
+          POLL_SECONDS: ${{ vars.POLL_SECONDS }}
+          CLEAR_MINUTES: ${{ vars.CLEAR_MINUTES }}
+          COOLDOWN_MINUTES: ${{ vars.COOLDOWN_MINUTES }}
+          SOURCE_STALE_MINUTES: ${{ vars.SOURCE_STALE_MINUTES }}
+          FEED_STALE_HOURS: ${{ vars.FEED_STALE_HOURS }}
+          STATUS_MIN_IMPACT: ${{ vars.STATUS_MIN_IMPACT }}
+          STATUS_EXTRA_URLS: ${{ vars.STATUS_EXTRA_URLS }}
+          STATUS_DISABLE: ${{ vars.STATUS_DISABLE }}
+          WATCH_ASNS: ${{ vars.WATCH_ASNS }}
+          BLUESKY_WINDOW_MINUTES: ${{ vars.BLUESKY_WINDOW_MINUTES }}
+          BLUESKY_MIN_AUTHORS: ${{ vars.BLUESKY_MIN_AUTHORS }}
+          BLUESKY_SPIKE_RATIO: ${{ vars.BLUESKY_SPIKE_RATIO }}
+          BLUESKY_WARMUP_POLLS: ${{ vars.BLUESKY_WARMUP_POLLS }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+          AGENT_BUS_PORT: ${{ vars.AGENT_BUS_PORT }}
+          CLOUDFLARE_RADAR_TOKEN: ${{ secrets.CLOUDFLARE_RADAR_TOKEN }}
+          NOTIFY_URLS: ${{ secrets.NOTIFY_URLS }}
+          AGENT_BUS_TOKEN: ${{ secrets.AGENT_BUS_TOKEN }}
+        run: |
+          for v in NOTIFY_URLS; do
+            [ -n "${!v}" ] || { echo "::error::secret $v is required"; exit 1; }
+          done
+          case "${PRIORITY:-high}" in high|low) ;; *) echo "::error::PRIORITY must be high or low"; exit 1;; esac
+          mkdir -p stage/context
+          cp -r its_always_dns requirements.txt Dockerfile .dockerignore stage/context/
+          (umask 077; : > stage/agent.env)
+          for v in ALERT_RELAY_URL ALERT_TOKEN POLL_SECONDS CLEAR_MINUTES COOLDOWN_MINUTES SOURCE_STALE_MINUTES FEED_STALE_HOURS STATUS_MIN_IMPACT STATUS_EXTRA_URLS STATUS_DISABLE WATCH_ASNS BLUESKY_WINDOW_MINUTES BLUESKY_MIN_AUTHORS BLUESKY_SPIKE_RATIO BLUESKY_WARMUP_POLLS TIMEZONE AGENT_BUS_PORT CLOUDFLARE_RADAR_TOKEN NOTIFY_URLS AGENT_BUS_TOKEN; do
+            if [ -n "${!v}" ]; then printf '%s=%s\n' "$v" "${!v}" >> stage/agent.env; fi
+          done
+          publish=""
+          [ -z "$BUS_HOST_PORT" ] || publish="$BUS_HOST_PORT:${AGENT_BUS_PORT:-8765}"
+          printf 'REVISION=%s\nPUBLISH=%s\nPRIORITY=%s-priority\n' "$GITHUB_SHA" "$publish" "${PRIORITY:-high}" > stage/deploy.env
+
+      - name: Ship, build and run
+        run: |
+          rsync -a --delete --exclude '__pycache__' stage/ "deploy@$AGENT_HOST:staging/$AGENT_NAME/"
+          ssh "deploy@$AGENT_HOST" sudo /usr/local/sbin/agent-deploy "$AGENT_NAME"
+
+      - name: Clean up rendered secrets
+        if: always()
+        run: rm -rf stage

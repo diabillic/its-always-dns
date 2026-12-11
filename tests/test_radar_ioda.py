@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+from its_always_dns.config import Config
+from its_always_dns.ioda import IodaCollector
+from its_always_dns.radar import RadarCollector
+
+
+def _resp(status: int = 200, payload: dict | list | None = None):
+    r = MagicMock()
+    r.status_code = status
+    body = json.dumps(payload if payload is not None else {})
+    r.text = body
+    r.content = body.encode("utf-8")
+    r.json.return_value = payload if payload is not None else {}
+    return r
+
+
+def test_radar_disabled_cleanly_without_token():
+    cfg = Config.from_env({})
+    session = MagicMock()
+    res = RadarCollector(cfg, session=session).poll(now=1000.0)
+    assert res.ok is True
+    assert res.disabled is True
+    assert res.signals == []
+    session.get.assert_not_called()
+
+
+def test_radar_unverified_is_early_verified_is_confirmed():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {
+            "success": True,
+            "result": {
+                "trafficAnomalies": [
+                    {"uuid": "a1", "status": "UNVERIFIED", "type": "LOCATION", "locationDetails": {"code": "US", "name": "United States"}, "startDate": "2026-12-11T18:00:00Z", "endDate": None},
+                    {"uuid": "a2", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 7922, "name": "Comcast"}, "startDate": "2026-12-11T18:05:00Z", "endDate": None},
+                ]
+            },
+        }),
+        _resp(200, {"success": True, "result": {"annotations": []}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    by_id = {s.external_id: s for s in res.signals}
+    assert by_id["radar-anom:a1"].kind == "early" and by_id["radar-anom:a1"].severity == "warning" and by_id["radar-anom:a1"].target_key == "country:US"
+    assert by_id["radar-anom:a2"].kind == "confirmed" and by_id["radar-anom:a2"].severity == "error" and by_id["radar-anom:a2"].target_key == "asn:7922"
+
+
+def test_radar_ignores_retroactive_ended_annotations():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": []}}),
+        _resp(200, {
+            "success": True,
+            "result": {
+                "annotations": [
+                    {
+                        "id": "out-old",
+                        "description": "Ended outage",
+                        "startDate": "2026-12-11T01:00:00Z",
+                        "endDate": "2026-12-11T03:00:00Z",
+                        "asns": [13335],
+                        "locations": ["US"],
+                        "outage": {"outageType": "NETWORK", "outageCause": "TECHNICAL_PROBLEM"},
+                    },
+                    {
+                        "id": "out-live",
+                        "description": "Ongoing Cloudflare drop",
+                        "startDate": "2026-12-11T18:00:00Z",
+                        "endDate": None,
+                        "asns": [13335],
+                        "locations": ["US"],
+                        "outage": {"outageType": "NETWORK", "outageCause": "TECHNICAL_PROBLEM"},
+                    },
+                ]
+            },
+        }),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert [s.external_id for s in res.signals] == ["radar-out:out-live"]
+    assert res.signals[0].target_key == "svc:cloudflare"
+    assert res.signals[0].kind == "confirmed"
+
+
+def test_radar_scope_mutually_exclusive_asn_vs_location():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {
+            "success": True,
+            "result": {
+                "trafficAnomalies": [
+                    # Tiny unlisted US ASN -> must be ignored even though location is US
+                    {"uuid": "tiny-us", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 399999, "name": "TinyTown Fiber"}, "locationDetails": {"code": "US", "name": "United States"}, "endDate": None},
+                    # Watched cloud ASN -> maps to svc:cloudflare
+                    {"uuid": "cf", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 13335, "name": "Cloudflare"}, "endDate": None},
+                    # Location-scoped country anomaly abroad -> nationwide, must match
+                    {"uuid": "de-nat", "status": "VERIFIED", "type": "LOCATION", "locationDetails": {"code": "DE", "name": "Germany"}, "endDate": None},
+                ]
+            },
+        }),
+        _resp(200, {
+            "success": True,
+            "result": {
+                "annotations": [
+                    # Unlisted US municipal ASN outage -> must NOT match location=US rule
+                    {"id": "muni-us", "description": "Tiny muni ISP", "asns": [399998], "locations": ["US"], "endDate": None, "outage": {"outageType": "NETWORK"}},
+                    # Global nationwide blackout with no ASNs -> matches
+                    {"id": "fr-nat", "description": "Nationwide outage in France", "asns": [], "locations": ["FR"], "endDate": None, "outage": {"outageType": "NATIONWIDE"}},
+                ]
+            },
+        }),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    targets = {s.target_key for s in res.signals}
+    assert targets == {"svc:cloudflare", "country:DE", "country:FR"}
+
+
+def test_radar_401_pauses_future_polls():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "bad-token"})
+    session = MagicMock()
+    session.get.return_value = _resp(401, {"success": False})
+    col = RadarCollector(cfg, session=session)
+    r1 = col.poll(now=1000.0)
+    assert r1.ok is False and col.auth_failed is True
+    assert "401" in r1.error
+    calls_after_first = session.get.call_count
+    r2 = col.poll(now=1300.0)
+    assert r2.ok is False and session.get.call_count == calls_after_first
+
+
+def test_radar_null_fields_do_not_crash():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": [{"uuid": None, "asnDetails": None, "locationDetails": None}, "garbage"]}}),
+        _resp(200, {"success": True, "result": {"annotations": [{"id": "x", "asns": None, "locations": None, "outage": None}]}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1000.0)
+    assert res.ok is True and res.signals == []
+
+
+def test_ioda_scope_country_region_asn_and_canonical_mapping():
+    cfg = Config.from_env({})
+    session = MagicMock()
+    session.get.return_value = _resp(200, {
+        "data": [
+            # Country critical anywhere -> matches
+            {"entity": {"type": "country", "code": "BR", "name": "Brazil"}, "level": "critical", "datasource": "bgp", "time": 1797015500, "value": 10, "historyValue": 100},
+            # Country normal/warning -> ignored (only nationwide critical)
+            {"entity": {"type": "country", "code": "ES", "name": "Spain"}, "level": "normal", "datasource": "bgp", "time": 1797015500},
+            # US region critical -> matches
+            {"entity": {"type": "region", "code": "US-CA", "name": "California"}, "level": "critical", "datasource": "ping-slash24", "time": 1797015500},
+            # Non-US region critical -> ignored
+            {"entity": {"type": "region", "code": "FR-IDF", "name": "Ile-de-France"}, "level": "critical", "datasource": "bgp", "time": 1797015500},
+            # Watched cloud ASN -> canonical svc:aws
+            {"entity": {"type": "asn", "code": "16509", "name": "Amazon.com, Inc."}, "level": "critical", "datasource": "bgp", "time": 1797015500},
+            # Unlisted ASN -> ignored
+            {"entity": {"type": "asn", "code": "399999", "name": "Small ISP"}, "level": "critical", "datasource": "bgp", "time": 1797015500},
+        ]
+    })
+    res = IodaCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    by_target = {s.target_key: s for s in res.signals}
+    assert set(by_target) == {"country:BR", "region:US-CA", "svc:aws"}
+    assert all(s.kind == "confirmed" and s.source == "ioda" for s in res.signals)
+
+
+def test_ioda_numeric_us_region_and_normal_recovery_transition():
+    cfg = Config.from_env({})
+    session = MagicMock()
+    session.get.return_value = _resp(200, {
+        "data": [
+            # Real IODA numeric US region code with US country metadata in attrs
+            {"entity": {"type": "region", "code": "3222", "name": "Virginia", "attrs": {"fqid": "geo.netacuity.NA.US.3222"}}, "level": "critical", "datasource": "bgp", "time": 1797015500},
+            # Earlier critical followed by newer normal recovery -> must NOT stay active
+            {"entity": {"type": "asn", "code": "7922", "name": "Comcast"}, "level": "critical", "datasource": "bgp", "time": 1797014000},
+            {"entity": {"type": "asn", "code": "7922", "name": "Comcast"}, "level": "normal", "datasource": "bgp", "time": 1797015600},
+            # Non-integer timestamp must be handled safely without crashing poll
+            {"entity": {"type": "country", "code": "XX", "name": "BadTime"}, "level": "critical", "datasource": "bgp", "time": "2026-12-11T19:00:00Z"},
+        ]
+    })
+    res = IodaCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    targets = {s.target_key for s in res.signals}
+    assert "region:US-3222" in targets
+    assert "asn:7922" not in targets
+
+
+def test_radar_non_dict_result_and_non_list_fields_handled_safely():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": "unexpected-string"}),
+        _resp(200, {"success": True, "result": {"annotations": [
+            {"id": "bad-types", "asns": 13335, "locations": "US", "endDate": None},
+            {"id": "as-prefix", "asns": ["AS13335"], "locations": ["US"], "endDate": None, "description": "CF drop"},
+        ]}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1000.0)
+    assert res.ok is True
+    assert [s.target_key for s in res.signals] == ["svc:cloudflare"]
