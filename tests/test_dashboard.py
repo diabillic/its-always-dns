@@ -25,6 +25,9 @@ def _make_agent(tmp_path):
             self._res = res
         def poll(self, now=None):
             return self._res
+        def fetch_country_traffic(self, code: str, hours: int = 24, now: float | None = None):
+            rng = "24h" if hours <= 24 else "7d"
+            return {"ok": True, "reason": "", "range": rng, "traffic": [{"t": 4_999_100.0, "v": 0.98}]}
 
     cols = [
         StaticCol("statuspage", SourceResult(
@@ -39,6 +42,10 @@ def _make_agent(tmp_path):
             display={
                 "events": [{"id": "r1", "source": "radar", "event_type": "outage", "status": "ongoing", "severity": "error", "ongoing": True, "in_scope": False, "label": "DE", "summary": "Germany drop", "country": "DE", "asn": None, "started_at": now - 600, "ended_at": None, "url": "https://radar.cloudflare.com/outage-center"}],
                 "traffic": {"24h": [{"t": now - 1800, "v": 0.92}, {"t": now - 900, "v": 1.0}], "7d": [{"t": now - 86400, "v": 0.88}]},
+                "top_locations": {
+                    "US": {"name": "United States", "share": 43.5, "rank": 1},
+                    "DE": {"name": "Germany", "share": 5.2, "rank": 2},
+                },
             },
         )),
         StaticCol("ioda", SourceResult(
@@ -174,3 +181,111 @@ def test_dashboard_serves_all_static_assets_and_js_has_no_innerhtml(tmp_path):
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
         assert forbidden not in js_text
     assert "(d.points || d.feed || []).filter" in js_text
+
+
+def test_world_json_has_country_polygons_and_small_territory_centroids(tmp_path):
+    agent = _make_agent(tmp_path)
+    st, _, body = _request(agent, "/world.json")
+    assert st == 200
+    world = json.loads(body)
+    countries = world.get("countries")
+    assert isinstance(countries, list) and len(countries) >= 170
+    ids = set()
+    for c in countries:
+        assert isinstance(c.get("id"), str)
+        assert isinstance(c.get("name"), str) and c["name"]
+        assert isinstance(c.get("c"), list) and len(c["c"]) == 2
+        rings = c.get("r")
+        assert isinstance(rings, list) and len(rings) >= 1
+        if c["id"]:
+            assert len(c["id"]) == 2 and c["id"].isupper()
+            ids.add(c["id"])
+        for ring in rings:
+            assert isinstance(ring, list) and len(ring) >= 6 and len(ring) % 2 == 0
+            x, y = ring[0], ring[1]
+            assert -1800 <= x <= 1800 and -600 <= y <= 900
+            for i in range(2, len(ring), 2):
+                dx, dy = ring[i], ring[i + 1]
+                assert abs(dx) < 1800, f"antimeridian jump in {c['name']} ({c['id']}): dx={dx}"
+                x += dx
+                y += dy
+                assert -1800 <= x <= 1800 and -600 <= y <= 900
+            assert abs(x - ring[0]) < 1800, f"antimeridian close jump in {c['name']} ({c['id']})"
+    assert "AQ" not in ids
+    assert {"US", "GB", "DE", "JP", "AU", "BR", "FJ", "RU"}.issubset(ids)
+    centroids = world.get("centroids", {})
+    for small in ("SG", "BH", "HK", "MT"):
+        assert small in centroids and len(centroids[small]) == 2
+
+
+def test_dashboard_map_includes_top_locations_and_country_endpoint(tmp_path):
+    agent = _make_agent(tmp_path)
+    st, _, body = _request(agent, "/api/map?hours=24")
+    assert st == 200
+    mp = json.loads(body)
+    assert mp["top_locations"]["US"]["share"] == 43.5
+    assert mp["top_locations"]["DE"]["rank"] == 2
+
+    st, _, body = _request(agent, "/api/country?code=US&hours=24")
+    assert st == 200
+    us = json.loads(body)
+    assert us["code"] == "US"
+    assert us["traffic_share"] == 43.5 and us["traffic_rank"] == 1
+    assert us["traffic_range"] == "24h" and len(us["traffic"]) == 1
+    assert us["links"]["radar"] == "https://radar.cloudflare.com/us"
+
+    st, _, body = _request(agent, "/api/country?code=de&hours=168")
+    assert st == 200
+    de = json.loads(body)
+    assert de["code"] == "DE" and de["traffic_range"] == "7d"
+    assert any(e["id"] == "r1" for e in de["events"])
+
+    for bad_path in (
+        "/api/country",
+        "/api/country?code=bad",
+        "/api/country?code=USA",
+        "/api/country?code=12",
+        "/api/country?code=US%26foo=1",
+        "/api/country?code=..",
+    ):
+        st, _, _ = _request(agent, bad_path)
+        assert st == 400, f"expected 400 for {bad_path}, got {st}"
+
+    # Basic auth guards /api/country when password is set
+    st, hdrs, _ = _request(agent, "/api/country?code=US", password="secret-pass")
+    assert st == 401 and "Basic" in hdrs.get("WWW-Authenticate", "")
+    good_auth = "Basic " + base64.b64encode(b"bill:secret-pass").decode("ascii")
+    st, _, _ = _request(agent, "/api/country?code=US", password="secret-pass", auth=good_auth)
+    assert st == 200
+
+
+def test_dashboard_title_is_outage_map_and_agent_name_preserved(tmp_path):
+    from its_always_dns.correlator import AUTHOR
+
+    assert AUTHOR == "It's always DNS"
+    agent = _make_agent(tmp_path)
+    st, _, ov_body = _request(agent, "/api/overview")
+    assert st == 200 and json.loads(ov_body)["agent"]["name"] == "It's always DNS"
+
+    st, _, html_body = _request(agent, "/")
+    assert st == 200
+    html = html_body.decode("utf-8")
+    assert "<title>Outage Map</title>" in html
+    assert "Outage Map</h1>" in html
+    for marker in (
+        'id="map-svg"',
+        'data-layer="outages"',
+        'data-layer="traffic"',
+        'id="map-regions"',
+        'id="zoom-in"',
+        'id="zoom-out"',
+        'id="zoom-reset"',
+        'id="country-inspector"',
+    ):
+        assert marker in html, f"missing {marker} in index.html"
+
+    st, _, css_body = _request(agent, "/app.css")
+    assert st == 200
+    css = css_body.decode("utf-8")
+    assert ".country:hover:not(.no-id)" not in css
+    assert ".country:hover {" in css

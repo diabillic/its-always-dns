@@ -279,3 +279,108 @@ def test_ioda_display_captures_global_non_us_alerts_without_alerting():
     assert len(res.display["events"]) == 2
     assert all(e["in_scope"] is False for e in res.display["events"])
     assert any(e["country"] == "FR" for e in res.display["events"])
+
+
+def test_radar_top_locations_parsed_and_failure_isolated():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": []}}),
+        _resp(200, {"success": True, "result": {"annotations": []}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": ["2026-12-11T18:00:00Z"], "values": ["1.0"]}}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": ["2026-12-11T18:00:00Z"], "values": ["0.9"]}}}),
+        _resp(200, {"success": True, "result": {"top_0": [
+            {"clientCountryAlpha2": "US", "clientCountryName": "United States", "value": "43.4712"},
+            {"clientCountryAlpha2": "BAD", "clientCountryName": "Invalid", "value": "5.0"},
+            {"clientCountryAlpha2": "DE", "clientCountryName": "Germany", "value": "5.12"},
+            {"clientCountryAlpha2": "FR", "clientCountryName": "France", "value": "NaN"},
+        ]}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    top = res.display["top_locations"]
+    assert top["US"] == {"name": "United States", "share": 43.471, "rank": 1}
+    assert top["DE"] == {"name": "Germany", "share": 5.12, "rank": 2}
+    assert "BAD" not in top and "FR" not in top
+
+    # Failure in top/locations is isolated from poll ok
+    session2 = MagicMock()
+    session2.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": []}}),
+        _resp(200, {"success": True, "result": {"annotations": []}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": [], "values": []}}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": [], "values": []}}}),
+        _resp(500, {"success": False}),
+    ]
+    res2 = RadarCollector(cfg, session=session2).poll(now=1797015900.0)
+    assert res2.ok is True
+    assert res2.display["top_locations"] == {}
+
+
+def test_radar_fetch_country_traffic_validation_cache_and_lru():
+    # Disabled without token
+    session_disabled = MagicMock()
+    col_disabled = RadarCollector(Config.from_env({}), session=session_disabled)
+    d = col_disabled.fetch_country_traffic("US", hours=24, now=1000.0)
+    assert d["ok"] is False and d["reason"] == "disabled"
+    session_disabled.get.assert_not_called()
+
+    # Invalid codes rejected with zero HTTP calls
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    col = RadarCollector(cfg, session=session)
+    for bad in ("", "U", "USA", "us", "12", "US&x=1", "../", "U$"):
+        r = col.fetch_country_traffic(bad, hours=24, now=1000.0)
+        assert r["ok"] is False and r["reason"] == "invalid_code"
+    session.get.assert_not_called()
+
+    # Valid fetch + 10-min cache hit + expiry + 7d separate key
+    session.get.return_value = _resp(200, {"success": True, "result": {"serie_0": {
+        "timestamps": ["2026-12-11T17:00:00Z", "2026-12-11T18:00:00Z"],
+        "values": ["NaN", "0.94"],
+    }}})
+    r1 = col.fetch_country_traffic("US", hours=24, now=1000.0)
+    assert r1["ok"] is True and r1["range"] == "24h" and len(r1["traffic"]) == 1 and r1["traffic"][0]["v"] == 0.94
+    assert session.get.call_count == 1
+    assert session.get.call_args.kwargs["params"]["location"] == "US"
+    assert session.get.call_args.kwargs["params"]["dateRange"] == "1d"
+
+    r2 = col.fetch_country_traffic("US", hours=24, now=1500.0)  # within 600s TTL
+    assert r2["ok"] is True and session.get.call_count == 1
+
+    r3 = col.fetch_country_traffic("US", hours=24, now=1601.0)  # expired TTL
+    assert r3["ok"] is True and session.get.call_count == 2
+
+    r4 = col.fetch_country_traffic("US", hours=168, now=1601.0)  # separate 7d key
+    assert r4["ok"] is True and r4["range"] == "7d" and session.get.call_count == 3
+    assert session.get.call_args.kwargs["params"]["dateRange"] == "7d"
+
+    # Bounded LRU cap <= 64 entries
+    for i in range(70):
+        cc = chr(65 + (i // 26)) + chr(65 + (i % 26))
+        col.fetch_country_traffic(cc, hours=24, now=2000.0 + i)
+    assert len(col._country_cache) == 64
+
+    # Transient HTTP error is not cached and does not poison auth_failed
+    session.get.return_value = _resp(500, {"success": False})
+    r_err = col.fetch_country_traffic("ZZ", hours=24, now=3000.0)
+    assert r_err["ok"] is False and r_err["reason"] == "error"
+    assert col.auth_failed is False
+    assert ("ZZ", "24h") not in col._country_cache
+
+
+def test_radar_uses_thread_local_sessions_when_no_session_injected():
+    import threading
+
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    col = RadarCollector(cfg)
+    seen: list[int] = []
+
+    def worker():
+        seen.append(id(col._get_session()))
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+    assert len(seen) == 2 and seen[0] != seen[1]

@@ -8,6 +8,7 @@ from its_always_dns.models import (
     Signal,
     SourceResult,
     canonical_asn_target,
+    infer_country,
 )
 from its_always_dns.state import State
 
@@ -89,3 +90,11 @@ def test_config_dashboard_defaults_and_override():
     assert cfg_set.dashboard_port == 9090
     assert cfg_set.dashboard_password == "secret"
     assert Config.from_env({"DASHBOARD_PORT": "0"}).dashboard_port == 0
+
+
+def test_infer_country_extracts_us_isp_from_asn_target_key():
+    assert infer_country("Comcast", target_key="asn:7922") == "US"
+    assert infer_country("AT&T", target_key="asn:7018") == "US"
+    assert infer_country("Cloudflare", target_key="asn:13335") == "US"
+    assert infer_country("Unknown ISP", target_key="asn:399999") == ""
+    assert infer_country("me-south-1 Bahrain", target_key="svc:aws") == "BH"

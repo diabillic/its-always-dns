@@ -314,3 +314,87 @@ def test_empty_ioda_poll_clears_prior_ongoing_display_events(tmp_path):
     agent.cycle(now=now + 300)
     assert st["meta"]["display_events"][0]["ongoing"] is False
     assert st["meta"]["display_events"][0]["ended_at"] == now + 300
+
+
+def test_agent_country_detail_combines_sources_and_runs_radar_http_outside_lock(tmp_path):
+    import threading
+
+    cfg = Config.from_env({})
+    st = State(str(tmp_path / "state.json"))
+    st["meta"]["initialized"] = True
+    now = 5_000_000.0
+    lock_free: list[bool] = []
+
+    class RadarWithCountry(FakeCollector):
+        def __init__(self, agent_ref):
+            super().__init__("radar", [SourceResult("radar", True, display={
+                "events": [{"id": "r-us", "source": "radar", "country": "US", "label": "US", "summary": "US drop", "severity": "error", "started_at": now - 120, "ongoing": True, "in_scope": True, "url": "https://radar.cloudflare.com/us"}],
+                "traffic": {"24h": [{"t": now - 900, "v": 1.0}], "7d": []},
+                "top_locations": {
+                    "US": {"name": "United States", "share": 42.1, "rank": 1},
+                    "BH": {"name": "Bahrain", "share": 0.12, "rank": 88},
+                },
+            })])
+            self._agent_ref = agent_ref
+
+        def fetch_country_traffic(self, code: str, hours: int = 24, now: float | None = None):
+            got = []
+            def probe():
+                ok = self._agent_ref[0].lock.acquire(blocking=False)
+                if ok:
+                    self._agent_ref[0].lock.release()
+                got.append(ok)
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join()
+            lock_free.append(got[0])
+            return {"ok": True, "reason": "", "range": "24h" if hours <= 24 else "7d", "traffic": [{"t": 4_999_100.0, "v": 0.96}]}
+
+    agent_ref: list[Agent] = []
+    cols = [
+        FakeCollector("statuspage", [SourceResult("statuspage", True, feed_ok=["aws"], display={
+            "feeds": [{"slug": "aws", "label": "AWS", "status": "outage", "status_url": "https://health.aws.amazon.com/health/status", "checked_at": now, "incidents": [
+                {"id": "aws-bh", "summary": "me-south-1 Bahrain connectivity", "url": "https://health.aws.amazon.com/health/status"},
+            ]}],
+        })]),
+        RadarWithCountry(agent_ref),
+        FakeCollector("ioda", [SourceResult("ioda", True, display={
+            "events": [{"id": "i-us", "source": "ioda", "country": "US", "label": "United States", "summary": "IODA US alert", "severity": "error", "started_at": now - 60, "ongoing": True, "in_scope": True, "url": "https://ioda.inetintel.cc.gatech.edu/country/US"}],
+        })]),
+    ]
+    agent = Agent(cfg, st, _outbox(True), cols)
+    agent_ref.append(agent)
+    agent.cycle(now=now)
+
+    us = agent.country_detail("US", hours=24, now=now)
+    assert lock_free == [True]
+    assert us["code"] == "US"
+    assert us["name"] == "United States"
+    assert us["traffic_share"] == 42.1 and us["traffic_rank"] == 1
+    assert us["traffic_ok"] is True and len(us["traffic"]) == 1
+    assert {e["id"] for e in us["events"]} == {"r-us", "i-us"}
+    assert us["links"]["radar"] == "https://radar.cloudflare.com/us"
+    assert us["links"]["ioda"] == "https://ioda.inetintel.cc.gatech.edu/country/US"
+
+    bh = agent.country_detail("BH", hours=24, now=now)
+    assert bh["code"] == "BH" and bh["traffic_rank"] == 88
+    assert any(e["source"] == "statuspage" and "Bahrain" in e["summary"] for e in bh["events"])
+
+
+def test_country_detail_includes_us_isp_asn_bluesky_spikes_and_active_outages(tmp_path):
+    cfg = Config.from_env({})
+    st = State(str(tmp_path / "state.json"))
+    st["meta"]["initialized"] = True
+    now = 5_000_000.0
+    sig = Signal("bluesky", "asn:7922", "Comcast", "bsky:asn:7922", "early", "warning", "Comcast spike", "", now)
+    cols = [
+        FakeCollector("bluesky", [SourceResult("bluesky", True, signals=[sig], display={
+            "connected": True, "posts_seen": 500, "posts_per_min": 50.0,
+            "targets": [{"target_key": "asn:7922", "label": "Comcast", "current_authors": 25, "baseline_median": 2.0, "threshold": 15.0, "ratio": 12.5, "spiking": True, "series": [[now, 25]]}],
+        })]),
+    ]
+    agent = Agent(cfg, st, _outbox(True), cols)
+    agent.cycle(now=now)
+    us = agent.country_detail("US", hours=24, now=now)
+    assert any(e["id"] == "bsky:asn:7922" for e in us["events"])
+    assert any(a["target_key"] == "asn:7922" for a in us["active_outages"])

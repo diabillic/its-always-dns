@@ -11,7 +11,7 @@ from .bus import BusTool, Runtime, schema
 from .config import Config
 from .correlator import AUTHOR, Correlator
 from .findings import Finding
-from .models import Signal, SourceResult
+from .models import Signal, SourceResult, infer_country
 from .notice import ICONS, Message, Outbox, Section
 from .state import State
 
@@ -45,6 +45,7 @@ class Agent:
         self._next_flush_at = 0.0
         self._status_feeds: list[dict[str, Any]] = []
         self._radar_traffic: dict[str, list[dict[str, float]]] = {"24h": [], "7d": []}
+        self._radar_top_locations: dict[str, dict[str, Any]] = {}
         self._bluesky_display: dict[str, Any] = {}
 
     # --- Durable Discord outbox (survives Discord outages and container restarts) ---
@@ -231,12 +232,16 @@ class Agent:
             self._status_feeds = [dict(f) for f in disp["feeds"]]
         elif res.source == "bluesky":
             self._bluesky_display = dict(disp)
-        elif res.source == "radar" and isinstance(disp.get("traffic"), dict):
-            tr = disp["traffic"]
-            if tr.get("24h"):
-                self._radar_traffic["24h"] = list(tr["24h"])
-            if tr.get("7d"):
-                self._radar_traffic["7d"] = list(tr["7d"])
+        elif res.source == "radar":
+            tr = disp.get("traffic")
+            if isinstance(tr, dict):
+                if tr.get("24h"):
+                    self._radar_traffic["24h"] = list(tr["24h"])
+                if tr.get("7d"):
+                    self._radar_traffic["7d"] = list(tr["7d"])
+            top = disp.get("top_locations")
+            if isinstance(top, dict) and top:
+                self._radar_top_locations = {k: dict(v) for k, v in top.items() if isinstance(v, dict)}
 
         incoming = disp.get("events")
         if res.ok and isinstance(incoming, list):
@@ -311,8 +316,118 @@ class Agent:
                     "24h": list(self._radar_traffic["24h"]),
                     "7d": list(self._radar_traffic["7d"]),
                 },
+                "radar_top_locations": {k: dict(v) for k, v in self._radar_top_locations.items()},
                 "display_events": events,
             }
+
+    def country_detail(self, code: str, hours: int = 24, now: float | None = None) -> dict[str, Any]:
+        """Country drill-down combining cached 4-source snapshot with lock-free Radar country traffic."""
+        cc = str(code or "").strip().upper()
+        now = time.time() if now is None else now
+        span = max(1, min(int(hours), 720))
+        snap = self.dashboard_snapshot(hours=span, now=now)
+
+        # Perform on-demand Radar HTTP fetch completely outside self.lock
+        default_rng = "24h" if span <= 24 else "7d"
+        traffic_res: dict[str, Any] = {"ok": False, "reason": "unavailable", "range": default_rng, "traffic": []}
+        for col in self.collectors:
+            if getattr(col, "name", "") == "radar" and hasattr(col, "fetch_country_traffic"):
+                try:
+                    traffic_res = col.fetch_country_traffic(cc, hours=span, now=now)
+                except Exception as exc:
+                    log.debug("Country traffic fetch for %s failed: %s", cc, exc)
+                    traffic_res = {"ok": False, "reason": "error", "range": default_rng, "traffic": []}
+                break
+
+        events: list[dict[str, Any]] = []
+        for ev in snap.get("display_events") or []:
+            ev_cc = str(ev.get("country") or "").upper() or infer_country(ev.get("summary") or "", ev.get("asn"))
+            if ev_cc == cc:
+                events.append({
+                    "id": ev.get("id") or "",
+                    "source": str(ev.get("source") or ""),
+                    "country": cc,
+                    "label": ev.get("label") or cc,
+                    "summary": ev.get("summary") or "",
+                    "severity": ev.get("severity") or "error",
+                    "ongoing": bool(ev.get("ongoing")),
+                    "in_scope": bool(ev.get("in_scope")),
+                    "at": ev.get("started_at") or ev.get("seen_at") or snap.get("generated_at", 0.0),
+                    "url": ev.get("url") or "",
+                })
+        for feed in snap.get("status_feeds") or []:
+            for inc in feed.get("incidents") or []:
+                ev_cc = infer_country(inc.get("summary") or "", target_key=f"svc:{feed.get('slug', '')}")
+                if ev_cc == cc:
+                    events.append({
+                        "id": f"sp:{feed.get('slug')}:{inc.get('id')}",
+                        "source": "statuspage",
+                        "country": cc,
+                        "label": feed.get("label") or feed.get("slug") or "Service",
+                        "summary": inc.get("summary") or "Service outage",
+                        "severity": "error",
+                        "ongoing": True,
+                        "in_scope": True,
+                        "at": feed.get("checked_at") or snap.get("generated_at", 0.0),
+                        "url": inc.get("url") or feed.get("status_url") or "",
+                    })
+        seen_bsky: set[str] = set()
+        for target in (snap.get("bluesky") or {}).get("targets") or []:
+            if target.get("spiking"):
+                tk = target["target_key"]
+                seen_bsky.add(tk)
+                if infer_country(target.get("label") or "", target_key=tk) == cc:
+                    events.append({
+                        "id": f"bsky:{tk}",
+                        "source": "bluesky",
+                        "country": cc,
+                        "label": target.get("label") or tk,
+                        "summary": f"{target.get('current_authors', 0)} unique Bluesky reports (baseline ~{target.get('baseline_median', 0)})",
+                        "severity": "warning",
+                        "ongoing": True,
+                        "in_scope": True,
+                        "at": snap.get("generated_at", 0.0),
+                        "url": "",
+                    })
+        active_outages: list[dict[str, Any]] = []
+        for inc in snap.get("active_outages") or []:
+            inc_cc = infer_country(inc.get("summary") or "", target_key=inc.get("target_key") or "")
+            if inc_cc == cc:
+                active_outages.append(dict(inc))
+                if "bluesky" in (inc.get("sources") or []) and inc.get("target_key") not in seen_bsky:
+                    events.append({
+                        "id": f"bsky:{inc.get('target_key')}",
+                        "source": "bluesky",
+                        "country": cc,
+                        "label": inc.get("label") or "",
+                        "summary": inc.get("summary") or "",
+                        "severity": inc.get("severity") or "warning",
+                        "ongoing": True,
+                        "in_scope": True,
+                        "at": inc.get("opened_at") or snap.get("generated_at", 0.0),
+                        "url": inc.get("url") or "",
+                    })
+
+        events.sort(key=lambda e: (0 if e["ongoing"] else 1, -(e["at"] or 0.0)))
+        top = (snap.get("radar_top_locations") or {}).get(cc) or {}
+        return {
+            "generated_at": snap.get("generated_at", now),
+            "code": cc,
+            "name": top.get("name") or cc,
+            "hours": span,
+            "traffic_share": top.get("share"),
+            "traffic_rank": top.get("rank"),
+            "traffic_ok": bool(traffic_res.get("ok")),
+            "traffic_reason": str(traffic_res.get("reason") or ""),
+            "traffic_range": str(traffic_res.get("range") or default_rng),
+            "traffic": list(traffic_res.get("traffic") or []),
+            "events": events,
+            "active_outages": active_outages,
+            "links": {
+                "radar": f"https://radar.cloudflare.com/{cc.lower()}",
+                "ioda": f"https://ioda.inetintel.cc.gatech.edu/country/{cc}",
+            },
+        }
 
     def _record_runtime(self) -> None:
         findings = [Finding(k, v, "error") for k, v in self.state["problems"].items()]

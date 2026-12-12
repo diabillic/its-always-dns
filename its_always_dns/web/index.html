@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>It's always DNS — Outage Radar</title>
+<title>Outage Map</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <main>
   <header class="top">
-    <h1><img src="/favicon.svg" alt=""> It's always DNS</h1>
+    <h1><img src="/favicon.svg" alt=""> Outage Map</h1>
     <div class="status" id="status"></div>
     <button class="theme" id="theme" type="button" title="Switch light/dark">Theme</button>
   </header>
@@ -36,23 +36,54 @@
           <h2>Global outage map</h2>
           <p class="hint" id="map-hint">Loading global signals…</p>
         </div>
-        <span class="pill live ok" id="map-live" title="Refreshes automatically every 30 seconds"><span class="dot"></span>Live</span>
+        <div class="map-head-right">
+          <div class="seg seg-sm" id="map-layer" role="group" aria-label="Map layer">
+            <button type="button" data-layer="outages" aria-pressed="true">Outages &amp; Signals</button>
+            <button type="button" data-layer="traffic" aria-pressed="false">Radar Traffic</button>
+          </div>
+          <span class="pill live ok" id="map-live" title="Refreshes automatically every 30 seconds"><span class="dot"></span>Live</span>
+        </div>
       </div>
+
       <div class="map-filters" id="map-filters" role="group" aria-label="Show sources on map">
         <button type="button" data-src="radar" aria-pressed="true"><i class="c-radar"></i>Cloudflare Radar <b id="map-n-radar">0</b></button>
         <button type="button" data-src="ioda" aria-pressed="true"><i class="c-ioda"></i>IODA v2 <b id="map-n-ioda">0</b></button>
         <button type="button" data-src="statuspage" aria-pressed="true"><i class="c-statuspage"></i>Status pages <b id="map-n-statuspage">0</b></button>
         <button type="button" data-src="bluesky" aria-pressed="true"><i class="c-bluesky"></i>Bluesky spikes <b id="map-n-bluesky">0</b></button>
-        <span class="map-scale">Pulsing = ongoing · Solid = ended</span>
+        <span class="map-scale" id="map-legend">Pulsing = ongoing · Solid = ended · Click any country to inspect</span>
       </div>
+
+      <div class="map-regions" id="map-regions" role="group" aria-label="Jump to region">
+        <button type="button" data-region="world" aria-pressed="true">World</button>
+        <button type="button" data-region="na" aria-pressed="false">North America</button>
+        <button type="button" data-region="eu" aria-pressed="false">Europe</button>
+        <button type="button" data-region="me" aria-pressed="false">Middle East</button>
+        <button type="button" data-region="ap" aria-pressed="false">Asia-Pacific</button>
+        <button type="button" data-region="sa" aria-pressed="false">South America</button>
+      </div>
+
       <div class="map-layout">
-        <div class="map" id="map" role="img" aria-label="Global outage map across all four sources">
-          <canvas id="map-base"></canvas>
-          <canvas id="map-fx"></canvas>
+        <div class="map" id="map">
+          <svg id="map-svg" viewBox="0 0 1000 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Interactive global outage map across all four sources">
+            <g id="map-viewport">
+              <g id="map-countries"></g>
+              <g id="map-markers"></g>
+            </g>
+          </svg>
+          <div class="map-controls" role="group" aria-label="Map zoom controls">
+            <button type="button" id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+            <button type="button" id="zoom-reset" title="Reset view" aria-label="Reset view">Reset</button>
+          </div>
+          <div class="map-zoom-hint">Scroll to zoom · Drag to pan · Click a country for live Radar traffic</div>
         </div>
+
         <aside class="feed" aria-live="polite">
-          <h3>Latest signals</h3>
-          <ol id="map-feed"></ol>
+          <div id="feed-panel">
+            <h3>Latest signals</h3>
+            <ol id="map-feed"></ol>
+          </div>
+          <div id="country-inspector" class="inspector" hidden></div>
         </aside>
       </div>
     </article>

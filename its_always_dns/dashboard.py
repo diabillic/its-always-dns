@@ -2,7 +2,8 @@
 
   GET /                        the dashboard UI
   GET /api/overview?hours=24   agent info, collector health, KPIs, active/history outages, status grid, ASNs, Bluesky
-  GET /api/map?hours=24        geo-located events across all four sources + newest-first signal feed
+  GET /api/map?hours=24        geo-located events across all four sources + Radar top locations + signal feed
+  GET /api/country?code=US     per-country Radar HTTP traffic curve (cached) + 4-source events + links
   GET /api/timeline?hours=24   Cloudflare Radar global HTTP traffic curve + multi-source outage timeline bars & events
   GET /health                  200 {"ok": true} (container health; never requires auth)
 
@@ -22,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .models import ASN_TO_SERVICE
+from .models import ASN_TO_SERVICE, ISO2_RE, infer_country
 
 log = logging.getLogger("its_always_dns.dashboard")
 
@@ -40,35 +41,8 @@ CSP = (
     "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 
-# Best-effort region/country hints for cloud status summaries without explicit ISO country codes
-_SUMMARY_COUNTRY_HINTS: tuple[tuple[str, str], ...] = (
-    ("uae", "AE"), ("me-central", "AE"), ("bahrain", "BH"), ("me-south", "BH"),
-    ("tokyo", "JP"), ("ap-northeast-1", "JP"), ("seoul", "KR"), ("singapore", "SG"),
-    ("sydney", "AU"), ("mumbai", "IN"), ("frankfurt", "DE"), ("ireland", "IE"),
-    ("london", "GB"), ("paris", "FR"), ("stockholm", "SE"), ("sao paulo", "BR"),
-    ("canada", "CA"), ("us-east", "US"), ("us-west", "US"), ("east us", "US"), ("west us", "US"),
-)
-
-# Watched US ISP ASNs default to US on the map when Radar/IODA omits a country code
-_US_ASNS: frozenset[int] = frozenset({7922, 20115, 7018, 701, 22394, 22773, 21928, 6128, 5650, 14593, 3356, 174, 6939})
-
-
-def _infer_country(text: str, asn: int | None = None, target_key: str = "") -> str:
-    if target_key.startswith("country:") and len(target_key) == 10:
-        return target_key.split(":", 1)[1].upper()
-    if target_key.startswith("region:"):
-        part = target_key.split(":", 1)[1].split("-", 1)[0].upper()
-        if len(part) == 2:
-            return part
-    low = (text or "").lower()
-    for needle, cc in _SUMMARY_COUNTRY_HINTS:
-        if needle in low:
-            return cc
-    if asn in _US_ASNS or asn in ASN_TO_SERVICE:
-        return "US"
-    if target_key.startswith("svc:") or target_key == "broad:internet":
-        return "US"
-    return ""
+# Country attribution helper is shared via models.infer_country so map and country inspector stay in sync.
+_infer_country = infer_country
 
 
 def _enrich_asns(snap: dict[str, Any]) -> list[dict[str, Any]]:
@@ -230,6 +204,7 @@ def build_map(snap: dict[str, Any], hours: int) -> dict[str, Any]:
         "generated_at": snap.get("generated_at", time.time()),
         "hours": hours,
         "counts": counts,
+        "top_locations": dict(snap.get("radar_top_locations") or {}),
         "points": points,
         "feed": points[:60],
     }
@@ -379,6 +354,12 @@ def make_handler(agent: Any, password: str = "", web_dir: str | None = None):
                 return self._json(200, build_overview(agent.dashboard_snapshot(hours=hours), hours))
             if parsed.path == "/api/map":
                 return self._json(200, build_map(agent.dashboard_snapshot(hours=hours), hours))
+            if parsed.path == "/api/country":
+                raw_code = (params.get("code") or [""])[0]
+                cc = raw_code.upper()
+                if not ISO2_RE.fullmatch(cc):
+                    return self._json(400, {"error": "Invalid ISO-2 country code"})
+                return self._json(200, agent.country_detail(cc, hours=hours))
             if parsed.path == "/api/timeline":
                 return self._json(200, build_timeline(agent.dashboard_snapshot(hours=hours), hours))
 

@@ -3,7 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
+
+ISO2_RE = re.compile(r"^[A-Z]{2}$")
+
+# Best-effort region/country hints for cloud status summaries without explicit ISO country codes.
+SUMMARY_COUNTRY_HINTS: tuple[tuple[str, str], ...] = (
+    ("uae", "AE"), ("me-central", "AE"), ("bahrain", "BH"), ("me-south", "BH"),
+    ("tokyo", "JP"), ("ap-northeast-1", "JP"), ("seoul", "KR"), ("singapore", "SG"),
+    ("sydney", "AU"), ("mumbai", "IN"), ("frankfurt", "DE"), ("ireland", "IE"),
+    ("london", "GB"), ("paris", "FR"), ("stockholm", "SE"), ("sao paulo", "BR"),
+    ("canada", "CA"), ("us-east", "US"), ("us-west", "US"), ("east us", "US"), ("west us", "US"),
+)
+
+# Watched US ISP ASNs default to US on the map when Radar/IODA omits a country code.
+US_ASNS: frozenset[int] = frozenset({7922, 20115, 7018, 701, 22394, 22773, 21928, 6128, 5650, 14593, 3356, 174, 6939})
 
 # Major US consumer/transit ISPs plus global cloud and CDN ASNs watched by Radar and IODA.
 DEFAULT_WATCH_ASNS: dict[int, str] = {
@@ -59,6 +74,31 @@ def canonical_asn_target(asn: int, fallback_name: str = "") -> tuple[str, str]:
     name = (DEFAULT_WATCH_ASNS.get(asn) or fallback_name or "").strip()
     label = f"{name} (AS{asn})" if name else f"AS{asn}"
     return f"asn:{asn}", label
+
+
+def infer_country(text: str, asn: int | None = None, target_key: str = "") -> str:
+    """Best-effort ISO-2 country attribution for map plotting and country drill-down."""
+    if target_key.startswith("country:") and len(target_key) == 10:
+        cc = target_key.split(":", 1)[1].upper()
+        if ISO2_RE.fullmatch(cc):
+            return cc
+    if target_key.startswith("region:"):
+        part = target_key.split(":", 1)[1].split("-", 1)[0].upper()
+        if ISO2_RE.fullmatch(part):
+            return part
+    if asn is None and target_key.startswith("asn:"):
+        clean = target_key.split(":", 1)[1].strip()
+        if clean.isdigit():
+            asn = int(clean)
+    low = (text or "").lower()
+    for needle, cc in SUMMARY_COUNTRY_HINTS:
+        if needle in low:
+            return cc
+    if asn in US_ASNS or asn in ASN_TO_SERVICE:
+        return "US"
+    if target_key.startswith("svc:") or target_key == "broad:internet":
+        return "US"
+    return ""
 
 
 @dataclass

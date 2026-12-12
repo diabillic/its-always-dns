@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any
 
 import requests
 
 from .config import Config
-from .models import Signal, SourceResult, canonical_asn_target
+from .models import ISO2_RE, Signal, SourceResult, canonical_asn_target
 from .status_pages import USER_AGENT
 
 log = logging.getLogger("its_always_dns.radar")
 
 RADAR_BASE = "https://api.cloudflare.com/client/v4/radar"
 TRAFFIC_REFRESH_SECONDS = 900
+COUNTRY_TRAFFIC_TTL = 600
+COUNTRY_TRAFFIC_MAX_CACHE = 64
 MAX_DISPLAY_EVENTS = 100
 
 
@@ -65,15 +69,57 @@ def _parse_timeseries(data: Any) -> list[dict[str, float]]:
     return out
 
 
+def _parse_top_locations(data: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(data, dict):
+        return {}
+    result = data.get("result")
+    if not isinstance(result, dict):
+        return {}
+    items = result.get("top_0")
+    if not isinstance(items, list):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    rank = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cc = str(item.get("clientCountryAlpha2") or "").strip().upper()
+        if not ISO2_RE.fullmatch(cc):
+            continue
+        try:
+            share = float(item.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(share) or share < 0:
+            continue
+        rank += 1
+        name = str(item.get("clientCountryName") or cc).strip() or cc
+        out[cc] = {"name": name, "share": round(share, 3), "rank": rank}
+    return out
+
+
 class RadarCollector:
     name = "radar"
 
     def __init__(self, cfg: Config, session: requests.Session | None = None):
         self.cfg = cfg
-        self.session = session or requests.Session()
+        self._injected_session = session
+        self._tls = threading.local()
         self.auth_failed = False
         self._traffic_cache: dict[str, list[dict[str, float]]] = {"24h": [], "7d": []}
+        self._top_locations: dict[str, dict[str, Any]] = {}
         self._traffic_at: float = 0.0
+        self._country_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._country_lock = threading.Lock()
+
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._tls.session = sess
+        return sess
 
     def poll(self, now: float | None = None) -> SourceResult:
         now = time.time() if now is None else now
@@ -121,7 +167,7 @@ class RadarCollector:
             log.warning("Cloudflare Radar poll failed: %s", msg)
             return SourceResult(source=self.name, ok=False, error=msg)
 
-        # Optional HTTP global traffic curve for dashboard (cached 15 min, completely isolated from poll ok)
+        # Optional HTTP global traffic curve & top locations for dashboard (cached 15 min, isolated from poll ok)
         if now - self._traffic_at >= TRAFFIC_REFRESH_SECONDS or not self._traffic_cache["24h"]:
             self._refresh_traffic(headers, now)
 
@@ -133,6 +179,7 @@ class RadarCollector:
             display={
                 "events": display_events[:MAX_DISPLAY_EVENTS],
                 "traffic": {"24h": list(self._traffic_cache["24h"]), "7d": list(self._traffic_cache["7d"])},
+                "top_locations": {k: dict(v) for k, v in self._top_locations.items()},
             },
         )
 
@@ -151,11 +198,68 @@ class RadarCollector:
                     updated = True
             except Exception as exc:
                 log.debug("Cloudflare Radar HTTP timeseries (%s) skipped: %s", key, exc)
+        try:
+            top_data = self._get(
+                f"{RADAR_BASE}/http/top/locations",
+                {"dateRange": "1d", "limit": 100, "format": "json"},
+                headers,
+            )
+            parsed_top = _parse_top_locations(top_data)
+            if parsed_top:
+                self._top_locations = parsed_top
+                updated = True
+        except Exception as exc:
+            log.debug("Cloudflare Radar top locations skipped: %s", exc)
         if updated:
             self._traffic_at = now
 
+    def fetch_country_traffic(self, code: str, hours: int = 24, now: float | None = None) -> dict[str, Any]:
+        """On-demand Cloudflare Radar HTTP timeseries for one ISO-2 country (10-min TTL, 64-entry LRU)."""
+        now = time.time() if now is None else now
+        rng, date_range, interval = ("24h", "1d", "15m") if hours <= 24 else ("7d", "7d", "1h")
+        if not isinstance(code, str) or not ISO2_RE.fullmatch(code):
+            return {"ok": False, "reason": "invalid_code", "range": rng, "traffic": []}
+        if not self.cfg.radar_token:
+            return {"ok": False, "reason": "disabled", "range": rng, "traffic": []}
+        if self.auth_failed:
+            return {"ok": False, "reason": "auth_failed", "range": rng, "traffic": []}
+
+        key = (code, rng)
+        with self._country_lock:
+            cached = self._country_cache.get(key)
+            if cached is not None and (now - cached[0]) < COUNTRY_TRAFFIC_TTL:
+                self._country_cache.move_to_end(key)
+                res = cached[1]
+                return {"ok": res["ok"], "reason": res["reason"], "range": res["range"], "traffic": list(res["traffic"])}
+
+        headers = {
+            "Authorization": f"Bearer {self.cfg.radar_token}",
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        }
+        try:
+            data = self._get(
+                f"{RADAR_BASE}/http/timeseries",
+                {"location": code, "dateRange": date_range, "aggInterval": interval, "format": "json"},
+                headers,
+            )
+            pts = _parse_timeseries(data)
+        except _AuthError:
+            return {"ok": False, "reason": "auth_failed", "range": rng, "traffic": []}
+        except Exception as exc:
+            log.debug("Cloudflare Radar country timeseries (%s/%s) failed: %s", code, rng, exc)
+            return {"ok": False, "reason": "error", "range": rng, "traffic": []}
+
+        result = {"ok": True, "reason": "", "range": rng, "traffic": pts}
+        with self._country_lock:
+            self._country_cache[key] = (now, result)
+            self._country_cache.move_to_end(key)
+            while len(self._country_cache) > COUNTRY_TRAFFIC_MAX_CACHE:
+                self._country_cache.popitem(last=False)
+        return {"ok": True, "reason": "", "range": rng, "traffic": list(pts)}
+
     def _get(self, url: str, params: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
-        resp = self.session.get(url, params=params, headers=headers, timeout=15)
+        resp = self._get_session().get(url, params=params, headers=headers, timeout=15)
         if resp.status_code in (401, 403):
             raise _AuthError(f"Cloudflare Radar token rejected (HTTP {resp.status_code})")
         if resp.status_code >= 400:
