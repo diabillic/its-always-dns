@@ -22,6 +22,7 @@ const REGIONS = {
 };
 
 const state = {
+  viewName: window.location.hash === "#cves" ? "cves" : "outages",
   hours: 24,
   query: "",
   layer: "outages",
@@ -33,6 +34,13 @@ const state = {
   overview: null,
   mapData: null,
   timeline: null,
+  cvesData: null,
+  cveLoading: false,
+  cveError: "",
+  cveReqId: 0,
+  cveFilter: "all",
+  cveSort: "date",
+  expandedCve: "",
   showSrc: new Set(SOURCES),
   world: null,
   worldP: null,
@@ -200,6 +208,38 @@ function loadWorld() {
   return state.worldP;
 }
 
+// ---------- View Switching ----------
+function setView(name, updateHash) {
+  const target = name === "cves" ? "cves" : "outages";
+  state.viewName = target;
+  $("view-outages").hidden = target !== "outages";
+  $("view-cves").hidden = target !== "cves";
+  $("range").hidden = target !== "outages";
+  for (const b of $("view-switch").querySelectorAll("button[data-view]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.view === target));
+  }
+  $("search").placeholder = target === "cves"
+    ? "Filter CVE ID, vendor, product, CWE, description…"
+    : "Filter services, ASNs, countries, causes…";
+  if (updateHash) {
+    const nextHash = target === "cves" ? "#cves" : "#outages";
+    if (window.location.hash !== nextHash) {
+      try { history.replaceState(null, "", nextHash); } catch { window.location.hash = nextHash; }
+    }
+  }
+  hideTip();
+  if (target === "cves") {
+    const staleOrExpired = !state.cvesData
+      || state.cvesData.stale
+      || !(state.cvesData.cves && state.cvesData.cves.length)
+      || (state.cvesData.cached_at && (Date.now() / 1000 - state.cvesData.cached_at) >= 3600);
+    if (staleOrExpired && !state.cveLoading) loadCves(false);
+    else renderCves();
+  } else {
+    renderTimeline();
+  }
+}
+
 // ---------- Header, banners, KPI tiles ----------
 function pill(cls, text, title) {
   return el("span", { class: `pill ${cls}`, title }, el("span", { class: "dot" }), text);
@@ -319,13 +359,17 @@ function zoomAt(factor, sx, sy) {
   applyTransform();
 }
 
+function svgMetrics() {
+  const rect = $("map-svg").getBoundingClientRect();
+  const s = Math.max(1e-6, Math.min(rect.width / MAP_W, rect.height / MAP_H));
+  const ox = rect.left + (rect.width - MAP_W * s) / 2;
+  const oy = rect.top + (rect.height - MAP_H * s) / 2;
+  return { s, ox, oy };
+}
+
 function clientToSvg(evt) {
-  const svg = $("map-svg");
-  const rect = svg.getBoundingClientRect();
-  return [
-    ((evt.clientX - rect.left) / Math.max(1, rect.width)) * MAP_W,
-    ((evt.clientY - rect.top) / Math.max(1, rect.height)) * MAP_H,
-  ];
+  const { s, ox, oy } = svgMetrics();
+  return [(evt.clientX - ox) / s, (evt.clientY - oy) / s];
 }
 
 function trafficBucket(share) {
@@ -362,7 +406,7 @@ function renderMapSvg() {
 
   for (const p of d.points || []) {
     if (!state.showSrc.has(p.source)) continue;
-    if (!matchesQuery(p.label, p.summary, p.country, p.source)) continue;
+    if (!matchesQuery(p.label, p.summary, p.country, p.source, p.outage_type, p.cause)) continue;
     const cc = (p.country || "").toUpperCase();
     if (!cc || (!state.world.centroids[cc] && !state.world.byId.has(cc))) continue;
     if (!byCC.has(cc)) byCC.set(cc, []);
@@ -370,7 +414,6 @@ function renderMapSvg() {
   }
   state.byCC = byCC;
 
-  // Shade every country polygon according to active layer + selection
   for (const [cc, pathEl] of state.countryEls.entries()) {
     let cls = "country";
     if (state.layer === "traffic") {
@@ -389,7 +432,6 @@ function renderMapSvg() {
     pathEl.setAttribute("class", cls);
   }
 
-  // Render centroid markers (outage markers on both layers + small-territory traffic hubs on Radar Traffic layer)
   const markersLayer = $("map-markers");
   const frag = document.createDocumentFragment();
   const inv = 1 / Math.sqrt(state.view.k);
@@ -408,13 +450,7 @@ function renderMapSvg() {
         "data-y": y.toFixed(2),
         transform: `translate(${x.toFixed(2)} ${y.toFixed(2)}) scale(${inv.toFixed(4)})`,
       });
-      g.append(svgEl("circle", {
-        class: "marker-dot",
-        cx: 0,
-        cy: 0,
-        r: "3.4",
-        fill: cssVar(`--${bucket}`),
-      }));
+      g.append(svgEl("circle", { class: "marker-dot", cx: 0, cy: 0, r: "3.4", fill: cssVar(`--${bucket}`) }));
       g.append(svgEl("circle", { class: "marker-hit", cx: 0, cy: 0, r: "8" }));
       frag.append(g);
     }
@@ -474,7 +510,7 @@ function showCountryTooltip(evt, cc) {
   showTip(evt, `${flag(cc)} ${name} (${cc})`, rows);
 }
 
-// ---------- Country Inspector ----------
+// ---------- Inline Country Inspector bar ----------
 function renderMiniTrafficChart(container, pts, rangeLabel, ok, reason) {
   if (!ok) {
     const msg = reason === "disabled"
@@ -489,7 +525,7 @@ function renderMiniTrafficChart(container, pts, rangeLabel, ok, reason) {
     container.replaceChildren(el("div", { class: "empty", text: "No Radar HTTP data points returned for this country." }));
     return;
   }
-  const W = 290, H = 92, padL = 32, padR = 8, padT = 8, padB = 18;
+  const W = 340, H = 96, padL = 32, padR = 8, padT = 8, padB = 18;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const tMin = pts[0].t, tMax = Math.max(tMin + 1, pts[pts.length - 1].t);
   const vals = pts.map((p) => p.v);
@@ -507,12 +543,7 @@ function renderMiniTrafficChart(container, pts, rangeLabel, ok, reason) {
     s.append(lbl);
   }
   if (pts.length === 1) {
-    s.append(svgEl("circle", {
-      cx: xOf(pts[0].t).toFixed(1),
-      cy: yOf(pts[0].v).toFixed(1),
-      r: 3.5,
-      fill: cssVar("--series-2"),
-    }));
+    s.append(svgEl("circle", { cx: xOf(pts[0].t).toFixed(1), cy: yOf(pts[0].v).toFixed(1), r: 3.5, fill: cssVar("--series-2") }));
   } else {
     const coords = pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`);
     const lineD = `M ${coords.join(" L ")}`;
@@ -534,13 +565,11 @@ function renderMiniTrafficChart(container, pts, rangeLabel, ok, reason) {
 
 function renderInspector(cc, detail, loading) {
   const panel = $("country-inspector");
-  const feedPanel = $("feed-panel");
   if (!cc) {
     panel.hidden = true;
-    feedPanel.hidden = false;
+    panel.replaceChildren();
     return;
   }
-  feedPanel.hidden = true;
   panel.hidden = false;
 
   const top = state.mapData && state.mapData.top_locations && state.mapData.top_locations[cc];
@@ -555,8 +584,11 @@ function renderInspector(cc, detail, loading) {
   const badgeCls = hasOutage ? "error" : (hasWarn ? "warning" : "ok");
   const badgeTxt = hasOutage ? "Outage" : (hasWarn ? "Warning" : "Normal");
 
-  const backBtn = el("button", { type: "button", class: "insp-back", text: "← Latest signals" });
-  backBtn.addEventListener("click", closeInspector);
+  const closeBtn = el("button", { type: "button", class: "btn-subtle", text: "× Close" });
+  closeBtn.addEventListener("click", closeInspector);
+
+  const radarLink = safeUrl((detail && detail.links && detail.links.radar) || `https://radar.cloudflare.com/${cc.toLowerCase()}`);
+  const iodaLink = safeUrl((detail && detail.links && detail.links.ioda) || `https://ioda.inetintel.cc.gatech.edu/country/${cc}`);
 
   const chartWrap = el("div", { class: "insp-chart" });
   const rangeLabel = (detail && detail.traffic_range) || (state.hours <= 24 ? "24h" : "7d");
@@ -573,7 +605,7 @@ function renderInspector(cc, detail, loading) {
   if (!events.length) {
     evList.append(el("li", { class: "empty", text: "No Radar, IODA, status, or Bluesky events in this window." }));
   } else {
-    for (const e of events.slice(0, 30)) {
+    for (const e of events.slice(0, 20)) {
       const dt = new Date((e.at || 0) * 1000);
       const tStr = e.at ? (dt.toDateString() === today ? fmtHour.format(dt) : fmtDay.format(dt)) : "";
       evList.append(el("li", {},
@@ -585,39 +617,46 @@ function renderInspector(cc, detail, loading) {
     }
   }
 
-  const radarLink = safeUrl((detail && detail.links && detail.links.radar) || `https://radar.cloudflare.com/${cc.toLowerCase()}`);
-  const iodaLink = safeUrl((detail && detail.links && detail.links.ioda) || `https://ioda.inetintel.cc.gatech.edu/country/${cc}`);
-  const linksRow = el("div", { class: "insp-links" },
-    radarLink ? el("a", { href: radarLink, target: "_blank", rel: "noopener noreferrer", text: "Cloudflare Radar ↗" }) : null,
-    iodaLink ? el("a", { href: iodaLink, target: "_blank", rel: "noopener noreferrer", text: "IODA v2 ↗" }) : null
-  );
-
   panel.replaceChildren(
-    el("div", { class: "insp-top" }, backBtn, el("span", { class: "badge", text: cc })),
-    el("div", { class: "insp-head" },
-      el("span", { class: "insp-flag", text: flag(cc) }),
-      el("span", { class: "insp-name", text: name }),
-      el("span", { class: `badge ${badgeCls}`, text: badgeTxt })
-    ),
-    el("div", { class: "insp-stats" },
-      el("div", { class: "insp-stat" },
-        el("div", { class: "k", text: "Radar HTTP share" }),
-        el("div", { class: "v", text: share !== null ? `${share.toFixed(2)}%${rank ? ` (#${rank})` : ""}` : "Outside top 100" })
+    el("div", { class: "insp-top" },
+      el("div", { class: "insp-head" },
+        el("span", { class: "insp-flag", text: flag(cc) }),
+        el("span", { class: "insp-name", text: name }),
+        el("span", { class: "badge", text: cc }),
+        el("span", { class: `badge ${badgeCls}`, text: badgeTxt })
       ),
-      el("div", { class: "insp-stat" },
-        el("div", { class: "k", text: "Signals in range" }),
-        el("div", { class: "v", text: `${nf.format(events.length)} (${events.filter((e) => e.ongoing).length} active)` })
+      el("div", { class: "insp-actions" },
+        radarLink ? el("a", { href: radarLink, target: "_blank", rel: "noopener noreferrer", text: "Cloudflare Radar ↗" }) : null,
+        iodaLink ? el("a", { href: iodaLink, target: "_blank", rel: "noopener noreferrer", text: "IODA v2 ↗" }) : null,
+        closeBtn
       )
     ),
-    el("div", { class: "insp-chart-box" },
-      el("div", { class: "insp-chart-title" },
-        el("span", { text: "Cloudflare Radar HTTP traffic" }),
-        el("span", { class: "muted", text: rangeLabel })
+    el("div", { class: "insp-grid" },
+      el("div", { class: "insp-stats" },
+        el("div", { class: "insp-stat" },
+          el("div", { class: "k", text: "Radar HTTP traffic share" }),
+          el("div", { class: "v", text: share !== null ? `${share.toFixed(2)}%${rank ? ` (#${rank})` : ""}` : "Outside top 100" })
+        ),
+        el("div", { class: "insp-stat" },
+          el("div", { class: "k", text: "Signals in selected range" }),
+          el("div", { class: "v", text: `${nf.format(events.length)} (${events.filter((e) => e.ongoing).length} active)` })
+        )
       ),
-      chartWrap
-    ),
-    evList,
-    linksRow
+      el("div", { class: "insp-chart-box" },
+        el("div", { class: "insp-chart-title" },
+          el("span", { text: "Cloudflare Radar HTTP traffic" }),
+          el("span", { class: "muted", text: rangeLabel })
+        ),
+        chartWrap
+      ),
+      el("div", { class: "insp-events-box" },
+        el("div", { class: "insp-chart-title" },
+          el("span", { text: "Signals for this country" }),
+          el("span", { class: "muted", text: `${events.length}` })
+        ),
+        evList
+      )
+    )
   );
 }
 
@@ -653,6 +692,7 @@ function closeInspector() {
   renderInspector("", null, false);
 }
 
+// ---------- Outage Center Table below map ----------
 function renderMapSection() {
   const d = state.mapData;
   if (!d) return;
@@ -660,37 +700,268 @@ function renderMapSection() {
     const elCount = $(`map-n-${src}`);
     if (elCount) elCount.textContent = nf.format((d.counts && d.counts[src]) || 0);
   }
-  const visible = (d.points || d.feed || []).filter((e) => state.showSrc.has(e.source) && matchesQuery(e.label, e.summary, e.country, e.source));
+  const visible = (d.points || d.feed || []).filter((e) =>
+    state.showSrc.has(e.source) && matchesQuery(e.label, e.summary, e.country, e.source, e.outage_type, e.cause)
+  );
   $("map-hint").textContent = `${nf.format(visible.length)} visible signal${visible.length === 1 ? "" : "s"} across Cloudflare Radar, IODA v2, official status pages, and Bluesky`;
+  const renderedCount = Math.min(visible.length, 120);
+  const countLabel = visible.length > 120
+    ? `Showing ${renderedCount} of ${nf.format(visible.length)} rows`
+    : `${nf.format(visible.length)} row${visible.length === 1 ? "" : "s"}`;
+  $("outage-table-count").textContent = `${countLabel} · click a location to inspect`;
 
+  const tbl = $("outage-table");
   if (!visible.length) {
-    $("map-feed").replaceChildren(el("li", { class: "empty", text: "No matching signals in this window." }));
+    tbl.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "No matching outages or signals in this window." }))));
   } else {
-    const today = new Date().toDateString();
-    $("map-feed").replaceChildren(...visible.slice(0, 40).map((e) => {
-      const dt = new Date((e.at || 0) * 1000);
-      const tStr = e.at ? (dt.toDateString() === today ? fmtHour.format(dt) : fmtDay.format(dt)) : "";
+    const head = el("thead", {}, el("tr", {},
+      el("th", { text: "Location" }),
+      el("th", { text: "Source" }),
+      el("th", { text: "Type" }),
+      el("th", { text: "Cause / Detail" }),
+      el("th", { text: "Started" }),
+      el("th", { text: "Ended" }),
+      el("th", { text: "Scope" })
+    ));
+    const body = el("tbody", {}, ...visible.slice(0, 120).map((e) => {
       const cc = (e.country || "").toUpperCase();
-      const place = cc ? `${flag(cc)} ${e.label}` : e.label;
-      const li = el("li", { class: cc ? "clickable" : "" },
-        el("i", { class: `c-${e.source}` }),
-        el("span", { class: "src" }, linkOrText(`${SRC_LABEL[e.source] || e.source} · ${place}`, e.url)),
-        el("span", { class: "t", text: tStr }),
-        el("span", { class: "what", text: e.summary })
+      const locText = e.label || countryName(cc) || "Global";
+      const startStr = e.at ? fmtTime.format(new Date(e.at * 1000)) : "–";
+      let endCell;
+      if (e.ongoing) {
+        endCell = el("td", {}, el("span", { class: "badge error", text: "Ongoing" }));
+      } else if (e.ended_at) {
+        const dur = e.at && e.ended_at > e.at ? ` (${spanText(e.ended_at - e.at)})` : "";
+        endCell = el("td", { class: "when", text: `${fmtTime.format(new Date(e.ended_at * 1000))}${dur}` });
+      } else {
+        endCell = el("td", {}, el("span", { class: "badge ok", text: "Ended" }));
+      }
+
+      const summaryText = e.summary || "–";
+      const showCausePrefix = Boolean(e.cause) && !summaryText.toLowerCase().includes(e.cause.toLowerCase());
+      const detailCell = el("td", {},
+        showCausePrefix ? el("span", { class: "cause-tag", text: `${e.cause}:` }) : null,
+        linkOrText(summaryText, e.url)
+      );
+
+      const tr = el("tr", { class: cc ? "clickable" : "" },
+        el("td", {}, cc ? el("span", { class: "flag", text: flag(cc) }) : null, el("strong", { text: locText })),
+        el("td", {}, el("span", { class: "src-pill" }, el("i", { class: `c-${e.source}` }), SRC_LABEL[e.source] || e.source)),
+        el("td", {}, el("span", { class: "badge", text: e.outage_type || "Outage" })),
+        detailCell,
+        el("td", { class: "when", text: startStr }),
+        endCell,
+        el("td", {}, el("span", { class: `badge ${e.in_scope ? "alerted" : "global"}`, text: e.in_scope ? "Alerted" : "Global" }))
       );
       if (cc) {
-        li.addEventListener("click", (evt) => {
+        tr.addEventListener("click", (evt) => {
           if (evt.target.closest("a")) return;
           selectCountry(cc);
         });
       }
-      return li;
+      return tr;
     }));
+    tbl.replaceChildren(head, body);
   }
+
   renderMapSvg();
   if (state.selectedCC) {
     renderInspector(state.selectedCC, state.countryDetail, state.countryLoading);
   }
+}
+
+// ---------- Exploited CVEs View ----------
+async function loadCves(force) {
+  const btn = $("cve-refresh");
+  state.cveLoading = true;
+  if (btn) btn.disabled = true;
+  if (!state.cvesData) {
+    $("cve-table").replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Loading CISA KEV, FIRST EPSS, and Cloudflare Radar CVE data…" }))));
+  }
+  const reqId = ++state.cveReqId;
+  try {
+    const url = force ? "/api/cves?refresh=1" : "/api/cves";
+    const data = await getJSON(url);
+    if (reqId !== state.cveReqId) return;
+    state.cvesData = data;
+    state.cveError = "";
+    state.cveLoading = false;
+    renderCves();
+  } catch (err) {
+    if (reqId !== state.cveReqId) return;
+    state.cveLoading = false;
+    state.cveError = `Failed to load /api/cves (${err.message}).`;
+    if (state.cvesData) {
+      renderCves();
+    } else {
+      $("cve-banners").replaceChildren(
+        el("div", { class: "banner warn" }, el("strong", { text: "CVE feed error:" }), state.cveError)
+      );
+      $("cve-table").replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "Unable to load exploited CVEs right now. Click Refresh to retry." }))));
+    }
+  } finally {
+    if (btn && reqId === state.cveReqId) btn.disabled = false;
+  }
+}
+
+function renderCves() {
+  const d = state.cvesData;
+  if (!d) return;
+  const k = d.kpis || {};
+  const srcs = d.sources || {};
+
+  // Banners
+  const banners = [];
+  if (state.cveError) {
+    banners.push(el("div", { class: "banner warn" }, el("strong", { text: "CVE refresh error:" }), state.cveError));
+  }
+  if (d.stale) {
+    const hasRows = Boolean(d.cves && d.cves.length);
+    banners.push(el("div", { class: "banner warn" },
+      el("strong", { text: hasRows ? "Showing cached CVE data:" : "CVE feed unavailable:" }),
+      (srcs.cisa_kev && srcs.cisa_kev.error) || "Upstream CISA KEV fetch failed; click Refresh to retry."
+    ));
+  }
+  $("cve-banners").replaceChildren(...banners);
+
+  // KPI tiles
+  const recentN = k.displayed_count || 0;
+  $("cve-tiles").replaceChildren(
+    tile("CISA KEV catalog", nf.format(k.total_kev || 0), "confirmed exploited in the wild", "hero"),
+    tile("Added last 30 days", nf.format(k.added_30d || 0), `${nf.format(k.added_7d || 0)} in last 7 days`),
+    tile("Ransomware-linked", nf.format(k.ransomware_count || 0), "known ransomware campaigns", k.ransomware_count ? "alert" : ""),
+    tile("High EPSS ≥ 50%", nf.format(k.high_epss_count || 0), `in recent ${recentN} KEVs`),
+    tile("Critical CVSS", nf.format(k.critical_count || 0), `in recent ${recentN} KEVs (Radar)`)
+  );
+
+  // Source pills
+  const pillStatus = (s) => !s ? "" : (s.status === "ok" ? "ok" : (s.status === "degraded" ? "warn" : (s.status === "disabled" ? "" : "bad")));
+  $("cve-sources").replaceChildren(
+    pill(pillStatus(srcs.cisa_kev), "CISA KEV"),
+    pill(pillStatus(srcs.first_epss), "FIRST EPSS"),
+    pill(pillStatus(srcs.cloudflare_radar), srcs.cloudflare_radar && srcs.cloudflare_radar.status === "disabled" ? "Radar CVEs off" : "Radar CVEs"),
+    d.cached_at ? el("span", { class: "muted", text: `Updated ${ago(d.cached_at)}` }) : null
+  );
+
+  // Filter & sort
+  const nowSec = Date.now() / 1000;
+  const cutoff30 = nowSec - 30 * 86400;
+  let list = (d.cves || []).filter((c) => {
+    if (!matchesQuery(c.id, c.vendor, c.product, c.title, c.description, (c.cwes || []).join(" "))) return false;
+    if (state.cveFilter === "30d") {
+      const ts = c.date_added ? Date.parse(`${c.date_added}T00:00:00Z`) / 1000 : 0;
+      return ts >= cutoff30;
+    }
+    if (state.cveFilter === "ransomware") return Boolean(c.ransomware);
+    if (state.cveFilter === "epss") return typeof c.epss === "number" && c.epss >= 0.5;
+    if (state.cveFilter === "critical") return c.severity === "CRITICAL" || (typeof c.cvss_score === "number" && c.cvss_score >= 9.0);
+    return true;
+  });
+
+  if (state.cveSort === "epss") {
+    list = [...list].sort((a, b) => (b.epss ?? -1) - (a.epss ?? -1) || String(b.date_added).localeCompare(String(a.date_added)));
+  } else if (state.cveSort === "cvss") {
+    list = [...list].sort((a, b) => (b.cvss_score ?? -1) - (a.cvss_score ?? -1) || (b.epss ?? -1) - (a.epss ?? -1));
+  }
+
+  $("cve-count").textContent = `${nf.format(list.length)} of ${nf.format((d.cves || []).length)} recent KEVs`;
+
+  const tbl = $("cve-table");
+  if (!list.length) {
+    tbl.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "No matching exploited CVEs for this filter." }))));
+    return;
+  }
+
+  const head = el("thead", {}, el("tr", {},
+    el("th", { text: "CVE ID" }),
+    el("th", { text: "Vendor & Product" }),
+    el("th", { text: "Vulnerability" }),
+    el("th", { text: "CVSS" }),
+    el("th", { text: "EPSS (30d)" }),
+    el("th", { text: "Ransomware" }),
+    el("th", { text: "Added / Due" }),
+    el("th", { text: "References" })
+  ));
+
+  const rows = [];
+  for (const c of list) {
+    const expanded = state.expandedCve === c.id;
+    const sevCls = c.severity ? `sev-${c.severity}` : "";
+    const cvssNode = typeof c.cvss_score === "number"
+      ? el("span", { class: `badge ${sevCls}`, text: `${c.cvss_score.toFixed(1)}${c.severity ? ` ${c.severity}` : ""}` })
+      : el("span", { class: "muted", text: "–" });
+
+    let epssNode;
+    if (typeof c.epss === "number") {
+      const pctStr = `${(c.epss * 100).toFixed(1)}%`;
+      const pctlStr = typeof c.epss_percentile === "number" ? `P${Math.round(c.epss_percentile * 100)}` : "";
+      const fillCls = c.epss >= 0.5 ? "high" : (c.epss >= 0.25 ? "med" : "");
+      const barFill = el("div", { class: `epss-fill ${fillCls}` });
+      barFill.style.width = `${Math.max(2, Math.min(100, c.epss * 100)).toFixed(1)}%`;
+      epssNode = el("div", { class: "epss-cell" },
+        el("div", { class: "epss-top" }, el("strong", { text: pctStr }), el("span", { class: "muted", text: pctlStr })),
+        el("div", { class: "epss-bar" }, barFill)
+      );
+    } else {
+      epssNode = el("span", { class: "muted", text: "–" });
+    }
+
+    const links = c.links || {};
+    const csUrl = safeUrl(links.crowdsec);
+    const rdUrl = safeUrl(links.radar);
+    const nvdUrl = safeUrl(links.nvd);
+    const linksNode = el("div", { class: "cve-links" },
+      csUrl ? el("a", { href: csUrl, target: "_blank", rel: "noopener noreferrer", text: "CrowdSec ↗" }) : null,
+      rdUrl ? el("a", { href: rdUrl, target: "_blank", rel: "noopener noreferrer", text: "Radar ↗" }) : null,
+      nvdUrl ? el("a", { href: nvdUrl, target: "_blank", rel: "noopener noreferrer", text: "NVD ↗" }) : null
+    );
+
+    const tr = el("tr", { class: `cve-row${expanded ? " expanded" : ""}` },
+      el("td", { class: "mono" }, el("strong", { text: c.id })),
+      el("td", {}, el("div", { class: "cve-vendor", text: c.vendor }), el("div", { class: "cve-prod", text: c.product })),
+      el("td", { text: c.title }),
+      el("td", {}, cvssNode),
+      el("td", {}, epssNode),
+      el("td", {}, c.ransomware ? el("span", { class: "badge ransomware", text: "Known" }) : el("span", { class: "muted", text: "Unknown" })),
+      el("td", { class: "when" },
+        el("div", { text: c.date_added || "–" }),
+        c.due_date ? el("div", { class: "muted", text: `due ${c.due_date}` }) : null
+      ),
+      el("td", {}, linksNode)
+    );
+    tr.addEventListener("click", (evt) => {
+      if (evt.target.closest("a")) return;
+      state.expandedCve = expanded ? "" : c.id;
+      renderCves();
+    });
+    rows.push(tr);
+
+    if (expanded) {
+      const cweWrap = (c.cwes && c.cwes.length)
+        ? el("div", { class: "cve-cwes" }, ...c.cwes.map((cw) => el("span", { class: "badge", text: cw })))
+        : null;
+      const fixBadge = c.fix_available === true
+        ? el("span", { class: "badge ok", text: "Fix available" })
+        : c.fix_available === false ? el("span", { class: "badge warning", text: "No fix recorded" }) : null;
+      rows.push(el("tr", { class: "cve-detail-row" },
+        el("td", { colspan: "8" },
+          el("div", { class: "cve-detail-grid" },
+            el("div", {},
+              el("div", { class: "cve-detail-label", text: "Description" }),
+              el("div", { class: "cve-detail-text", text: c.description || "No description provided." }),
+              cweWrap
+            ),
+            el("div", {},
+              el("div", { class: "cve-detail-label", text: "CISA required action" }),
+              el("div", { class: "cve-detail-text", text: c.required_action || "Apply vendor mitigations." }),
+              fixBadge
+            )
+          )
+        )
+      ));
+    }
+  }
+  tbl.replaceChildren(head, el("tbody", {}, ...rows));
 }
 
 // ---------- Global HTTP Traffic & Outage Timeline ----------
@@ -807,7 +1078,7 @@ function renderBluesky(o) {
   ));
 }
 
-// ---------- Official Status Pages + Watched ASNs ----------
+// ---------- Official Status Pages + Watched ASNs + Correlated History ----------
 function renderStatusFeeds(o) {
   const feeds = (o.status_feeds || []).filter((f) => matchesQuery(f.label, f.slug, f.error, (f.incidents || []).map((i) => i.summary).join(" ")));
   if (!feeds.length) {
@@ -837,33 +1108,6 @@ function renderAsns(o) {
     el("td", {}, el("span", { class: `badge ${r.status}`, text: r.status.toUpperCase() })),
     el("td", { text: r.summary })
   )));
-  tbl.replaceChildren(head, body);
-}
-
-// ---------- Global Telemetry & Correlated History Tables ----------
-function renderTelemetryTable() {
-  const events = ((state.timeline && state.timeline.events) || []).filter((e) =>
-    matchesQuery(e.label, e.summary, e.country, e.source, e.asn ? `AS${e.asn}` : "")
-  );
-  const tbl = $("telemetry-table");
-  if (!events.length) {
-    tbl.replaceChildren(el("tbody", {}, el("tr", {}, el("td", { class: "empty", text: "No Radar or IODA telemetry events recorded in this range yet." }))));
-    return;
-  }
-  const head = el("thead", {}, el("tr", {},
-    el("th", { text: "When" }), el("th", { text: "Source" }), el("th", { text: "Scope" }),
-    el("th", { text: "Target" }), el("th", { text: "State" }), el("th", { text: "Summary" })
-  ));
-  const body = el("tbody", {}, ...events.slice(0, 120).map((e) =>
-    el("tr", {},
-      el("td", { class: "when", text: e.started_at ? fmtTime.format(new Date(e.started_at * 1000)) : "–" }),
-      el("td", {}, el("span", { class: "badge", text: SRC_LABEL[e.source] || e.source })),
-      el("td", {}, el("span", { class: `badge ${e.in_scope ? "alerted" : "global"}`, text: e.in_scope ? "Alerted" : "Global" })),
-      el("td", {}, el("span", { class: "flag", text: e.country ? flag(e.country) : "" }), linkOrText(e.label || countryName(e.country) || "Global", e.url)),
-      el("td", {}, el("span", { class: `badge ${e.ongoing ? "error" : "ok"}`, text: e.ongoing ? "Ongoing" : "Ended" })),
-      el("td", { text: e.summary })
-    )
-  ));
   tbl.replaceChildren(head, body);
 }
 
@@ -910,7 +1154,6 @@ function renderAll() {
   }
   renderMapSection();
   renderTimeline();
-  renderTelemetryTable();
 }
 
 async function refresh() {
@@ -971,6 +1214,15 @@ async function refresh() {
     renderTimeline();
   });
 
+  $("view-switch").addEventListener("click", (evt) => {
+    const btn = evt.target.closest("button[data-view]");
+    if (!btn) return;
+    setView(btn.dataset.view, true);
+  });
+  window.addEventListener("hashchange", () => {
+    setView(window.location.hash === "#cves" ? "cves" : "outages", false);
+  });
+
   $("range").addEventListener("click", (evt) => {
     const btn = evt.target.closest("button[data-hours]");
     if (!btn) return;
@@ -981,7 +1233,8 @@ async function refresh() {
 
   $("search").addEventListener("input", (evt) => {
     state.query = evt.target.value.trim();
-    renderAll();
+    if (state.viewName === "cves") renderCves();
+    else renderAll();
   });
 
   $("map-layer").addEventListener("click", (evt) => {
@@ -1010,6 +1263,25 @@ async function refresh() {
   $("zoom-in").addEventListener("click", () => zoomAt(1.5, MAP_W / 2, MAP_H / 2));
   $("zoom-out").addEventListener("click", () => zoomAt(1 / 1.5, MAP_W / 2, MAP_H / 2));
   $("zoom-reset").addEventListener("click", () => setRegion("world"));
+
+  // CVE view controls
+  $("cve-filters").addEventListener("click", (evt) => {
+    const btn = evt.target.closest("button[data-filter]");
+    if (!btn) return;
+    state.cveFilter = btn.dataset.filter || "all";
+    for (const b of $("cve-filters").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b === btn));
+    renderCves();
+  });
+
+  $("cve-sort").addEventListener("click", (evt) => {
+    const btn = evt.target.closest("button[data-sort]");
+    if (!btn) return;
+    state.cveSort = btn.dataset.sort || "date";
+    for (const b of $("cve-sort").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b === btn));
+    renderCves();
+  });
+
+  $("cve-refresh").addEventListener("click", () => loadCves(true));
 
   // Interactive SVG map pan, wheel-zoom, hover & click-to-inspect
   const svg = $("map-svg");
@@ -1048,10 +1320,8 @@ async function refresh() {
         try { svg.setPointerCapture(evt.pointerId); } catch { /* ignore */ }
       }
       if (state.drag.moved) {
-        const rect = svg.getBoundingClientRect();
-        const scaleX = MAP_W / Math.max(1, rect.width);
-        const scaleY = MAP_H / Math.max(1, rect.height);
-        state.view = clampView(state.drag.startTx + dxPx * scaleX, state.drag.startTy + dyPx * scaleY, state.view.k);
+        const { s } = svgMetrics();
+        state.view = clampView(state.drag.startTx + dxPx / s, state.drag.startTy + dyPx / s, state.view.k);
         if (state.view.k > 1 && state.region) {
           state.region = "";
           for (const b of $("map-regions").querySelectorAll("button[data-region]")) {
@@ -1088,18 +1358,18 @@ async function refresh() {
 
   window.addEventListener("pointerup", (evt) => finishDrag(evt, false));
   window.addEventListener("pointercancel", (evt) => finishDrag(evt, true));
-
   svg.addEventListener("mouseleave", hideTip);
 
   document.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape" && state.selectedCC) closeInspector();
   });
 
-  window.addEventListener("resize", () => { renderTimeline(); });
+  window.addEventListener("resize", () => { if (state.viewName === "outages") renderTimeline(); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) { clearTimeout(state.timer); }
     else { refresh(); }
   });
 
+  setView(state.viewName, false);
   refresh();
 })();

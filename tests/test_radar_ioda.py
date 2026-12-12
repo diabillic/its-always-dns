@@ -228,7 +228,10 @@ def test_radar_display_captures_global_and_ended_events_without_alerting():
     assert res.signals == []  # zero Discord alert signals!
     events = {e["id"]: e for e in res.display["events"]}
     assert "radar-anom:tiny-jp" in events and events["radar-anom:tiny-jp"]["in_scope"] is False
+    assert events["radar-anom:tiny-jp"]["outage_type"] == "Traffic anomaly"
     assert "radar-out:ended-de" in events and events["radar-out:ended-de"]["ongoing"] is False
+    assert events["radar-out:ended-de"]["outage_type"] == "Nationwide"
+    assert events["radar-out:ended-de"]["cause"] == "Power outage"
     assert len(res.display["traffic"]["24h"]) == 2
     assert len(res.display["traffic"]["7d"]) == 2
 
@@ -278,7 +281,8 @@ def test_ioda_display_captures_global_non_us_alerts_without_alerting():
     assert res.signals == []  # zero Discord alerts!
     assert len(res.display["events"]) == 2
     assert all(e["in_scope"] is False for e in res.display["events"])
-    assert any(e["country"] == "FR" for e in res.display["events"])
+    assert any(e["country"] == "FR" and e["outage_type"] == "Region" and e["cause"] == "BGP routing drop" for e in res.display["events"])
+    assert any(e["outage_type"] == "ASN" and e["cause"] == "Active probing drop" for e in res.display["events"])
 
 
 def test_radar_top_locations_parsed_and_failure_isolated():

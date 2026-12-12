@@ -4,6 +4,7 @@
   GET /api/overview?hours=24   agent info, collector health, KPIs, active/history outages, status grid, ASNs, Bluesky
   GET /api/map?hours=24        geo-located events across all four sources + Radar top locations + signal feed
   GET /api/country?code=US     per-country Radar HTTP traffic curve (cached) + 4-source events + links
+  GET /api/cves                known exploited CVEs (CISA KEV + FIRST EPSS + Cloudflare Radar, cached 1h)
   GET /api/timeline?hours=24   Cloudflare Radar global HTTP traffic curve + multi-source outage timeline bars & events
   GET /health                  200 {"ok": true} (container health; never requires auth)
 
@@ -131,16 +132,22 @@ def build_map(snap: dict[str, Any], hours: int) -> dict[str, Any]:
         if src in counts:
             counts[src] += 1
         cc = str(ev.get("country") or "").upper() or _infer_country(ev.get("summary") or "", ev.get("asn"))
+        ev_type = str(ev.get("outage_type") or ev.get("event_type") or "").strip()
+        if ev_type and ev_type.islower():
+            ev_type = ev_type.replace("_", " ").capitalize()
         points.append({
             "id": ev.get("id") or "",
             "source": src,
             "country": cc,
             "label": ev.get("label") or cc or "Global",
+            "outage_type": ev_type or "Outage",
+            "cause": str(ev.get("cause") or ""),
             "summary": ev.get("summary") or "",
             "severity": ev.get("severity") or "error",
             "ongoing": bool(ev.get("ongoing")),
             "in_scope": bool(ev.get("in_scope")),
             "at": ev.get("started_at") or ev.get("seen_at") or snap.get("generated_at", 0.0),
+            "ended_at": ev.get("ended_at"),
             "url": ev.get("url") or "",
         })
 
@@ -154,11 +161,14 @@ def build_map(snap: dict[str, Any], hours: int) -> dict[str, Any]:
                 "source": "statuspage",
                 "country": cc,
                 "label": feed.get("label") or feed.get("slug") or "Service",
+                "outage_type": "Service",
+                "cause": "Official incident",
                 "summary": inc.get("summary") or "Service outage",
                 "severity": "error",
                 "ongoing": True,
                 "in_scope": True,
                 "at": feed.get("checked_at") or snap.get("generated_at", 0.0),
+                "ended_at": None,
                 "url": inc.get("url") or feed.get("status_url") or "",
             })
 
@@ -175,11 +185,14 @@ def build_map(snap: dict[str, Any], hours: int) -> dict[str, Any]:
                 "source": "bluesky",
                 "country": cc,
                 "label": target.get("label") or tk,
+                "outage_type": "Crowd spike",
+                "cause": "Bluesky report surge",
                 "summary": f"{target.get('current_authors', 0)} unique Bluesky reports (baseline ~{target.get('baseline_median', 0)})",
                 "severity": "warning",
                 "ongoing": True,
                 "in_scope": True,
                 "at": snap.get("generated_at", 0.0),
+                "ended_at": None,
                 "url": "",
             })
     for inc in snap.get("active_outages") or []:
@@ -191,11 +204,14 @@ def build_map(snap: dict[str, Any], hours: int) -> dict[str, Any]:
                 "source": "bluesky",
                 "country": cc,
                 "label": inc.get("label") or "",
+                "outage_type": "Crowd spike",
+                "cause": "Bluesky report surge",
                 "summary": inc.get("summary") or "",
                 "severity": inc.get("severity") or "warning",
                 "ongoing": True,
                 "in_scope": True,
                 "at": inc.get("opened_at") or snap.get("generated_at", 0.0),
+                "ended_at": None,
                 "url": inc.get("url") or "",
             })
 
@@ -360,6 +376,9 @@ def make_handler(agent: Any, password: str = "", web_dir: str | None = None):
                 if not ISO2_RE.fullmatch(cc):
                     return self._json(400, {"error": "Invalid ISO-2 country code"})
                 return self._json(200, agent.country_detail(cc, hours=hours))
+            if parsed.path == "/api/cves":
+                force = (params.get("refresh") or [""])[0] in ("1", "true", "yes")
+                return self._json(200, agent.get_cves(force=force))
             if parsed.path == "/api/timeline":
                 return self._json(200, build_timeline(agent.dashboard_snapshot(hours=hours), hours))
 

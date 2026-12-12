@@ -25,6 +25,13 @@ COUNTRY_TRAFFIC_MAX_CACHE = 64
 MAX_DISPLAY_EVENTS = 100
 
 
+def _humanize_enum(raw: Any) -> str:
+    txt = str(raw or "").replace("_", " ").strip()
+    if not txt:
+        return ""
+    return txt[0].upper() + txt[1:].lower()
+
+
 def _parse_iso(value: Any) -> float | None:
     if not value or not isinstance(value, str):
         return None
@@ -303,6 +310,8 @@ class RadarCollector:
                 "id": f"radar-anom:{uid}",
                 "source": self.name,
                 "event_type": "anomaly",
+                "outage_type": "Traffic anomaly",
+                "cause": f"Traffic drop ({status.lower()})",
                 "status": status.lower(),
                 "severity": severity,
                 "ongoing": ongoing,
@@ -329,6 +338,8 @@ class RadarCollector:
             "id": f"radar-anom:{uid}",
             "source": self.name,
             "event_type": "anomaly",
+            "outage_type": "Traffic anomaly",
+            "cause": f"Traffic drop ({status.lower()})",
             "status": status.lower(),
             "severity": severity,
             "ongoing": ongoing,
@@ -357,6 +368,7 @@ class RadarCollector:
         outage = item.get("outage") if isinstance(item.get("outage"), dict) else {}
         outage_type = str(outage.get("outageType") or "").upper()
         cause = str(outage.get("outageCause") or "").replace("_", " ").strip().lower()
+        cause_label = _humanize_enum(outage.get("outageCause"))
         summary = f"{desc} ({cause})" if cause and cause not in desc.lower() else desc
 
         raw_asns = item.get("asns")
@@ -373,6 +385,7 @@ class RadarCollector:
         raw_locs = item.get("locations")
         locations = [str(c).strip().upper() for c in raw_locs if c] if isinstance(raw_locs, list) else []
         first_country = next((c.split("-", 1)[0] for c in locations if len(c.split("-", 1)[0]) == 2), "")
+        type_label = _humanize_enum(outage_type) or ("Network" if asns else "Location")
 
         sigs: list[Signal] = []
         disps: list[dict[str, Any]] = []
@@ -385,6 +398,8 @@ class RadarCollector:
                     "id": f"radar-out:{aid}:as{asn}",
                     "source": self.name,
                     "event_type": "outage",
+                    "outage_type": type_label,
+                    "cause": cause_label,
                     "status": "ongoing" if ongoing else "ended",
                     "severity": "error",
                     "ongoing": ongoing,
@@ -412,6 +427,8 @@ class RadarCollector:
                 "id": f"radar-out:{aid}" if len(locations) == 1 else f"radar-out:{aid}:{code}",
                 "source": self.name,
                 "event_type": "outage",
+                "outage_type": type_label,
+                "cause": cause_label,
                 "status": "ongoing" if ongoing else "ended",
                 "severity": "error",
                 "ongoing": ongoing,

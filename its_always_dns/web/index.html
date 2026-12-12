@@ -11,6 +11,10 @@
 <main>
   <header class="top">
     <h1><img src="/favicon.svg" alt=""> Outage Map</h1>
+    <div class="seg" id="view-switch" role="group" aria-label="Dashboard view">
+      <button type="button" data-view="outages" aria-pressed="true">Outage Map</button>
+      <button type="button" data-view="cves" aria-pressed="false">Exploited CVEs</button>
+    </div>
     <div class="status" id="status"></div>
     <button class="theme" id="theme" type="button" title="Switch light/dark">Theme</button>
   </header>
@@ -21,48 +25,48 @@
       <button type="button" data-hours="168" aria-pressed="false">7 days</button>
       <button type="button" data-hours="720" aria-pressed="false">30 days</button>
     </div>
-    <input type="search" id="search" placeholder="Filter services, ASNs, countries, summaries…" aria-label="Filter dashboard">
+    <input type="search" id="search" placeholder="Filter services, ASNs, countries, causes…" aria-label="Filter dashboard">
     <span class="updated" id="updated"></span>
   </div>
 
-  <div id="banners"></div>
+  <div id="view-outages">
+    <div id="banners"></div>
 
-  <section class="tiles" id="tiles" aria-label="Summary metrics"></section>
+    <section class="tiles" id="tiles" aria-label="Summary metrics"></section>
 
-  <section class="grid" id="content">
-    <article class="card" id="map-card">
-      <div class="card-head">
-        <div>
-          <h2>Global outage map</h2>
-          <p class="hint" id="map-hint">Loading global signals…</p>
-        </div>
-        <div class="map-head-right">
-          <div class="seg seg-sm" id="map-layer" role="group" aria-label="Map layer">
-            <button type="button" data-layer="outages" aria-pressed="true">Outages &amp; Signals</button>
-            <button type="button" data-layer="traffic" aria-pressed="false">Radar Traffic</button>
+    <section class="grid" id="content">
+      <article class="card" id="map-card">
+        <div class="card-head">
+          <div>
+            <h2>Global outage center</h2>
+            <p class="hint" id="map-hint">Loading global signals…</p>
           </div>
-          <span class="pill live ok" id="map-live" title="Refreshes automatically every 30 seconds"><span class="dot"></span>Live</span>
+          <div class="map-head-right">
+            <div class="seg seg-sm" id="map-layer" role="group" aria-label="Map layer">
+              <button type="button" data-layer="outages" aria-pressed="true">Outages &amp; Signals</button>
+              <button type="button" data-layer="traffic" aria-pressed="false">Radar Traffic</button>
+            </div>
+            <span class="pill live ok" id="map-live" title="Refreshes automatically every 30 seconds"><span class="dot"></span>Live</span>
+          </div>
         </div>
-      </div>
 
-      <div class="map-filters" id="map-filters" role="group" aria-label="Show sources on map">
-        <button type="button" data-src="radar" aria-pressed="true"><i class="c-radar"></i>Cloudflare Radar <b id="map-n-radar">0</b></button>
-        <button type="button" data-src="ioda" aria-pressed="true"><i class="c-ioda"></i>IODA v2 <b id="map-n-ioda">0</b></button>
-        <button type="button" data-src="statuspage" aria-pressed="true"><i class="c-statuspage"></i>Status pages <b id="map-n-statuspage">0</b></button>
-        <button type="button" data-src="bluesky" aria-pressed="true"><i class="c-bluesky"></i>Bluesky spikes <b id="map-n-bluesky">0</b></button>
-        <span class="map-scale" id="map-legend">Pulsing = ongoing · Solid = ended · Click any country to inspect</span>
-      </div>
+        <div class="map-filters" id="map-filters" role="group" aria-label="Show sources on map">
+          <button type="button" data-src="radar" aria-pressed="true"><i class="c-radar"></i>Cloudflare Radar <b id="map-n-radar">0</b></button>
+          <button type="button" data-src="ioda" aria-pressed="true"><i class="c-ioda"></i>IODA v2 <b id="map-n-ioda">0</b></button>
+          <button type="button" data-src="statuspage" aria-pressed="true"><i class="c-statuspage"></i>Status pages <b id="map-n-statuspage">0</b></button>
+          <button type="button" data-src="bluesky" aria-pressed="true"><i class="c-bluesky"></i>Bluesky spikes <b id="map-n-bluesky">0</b></button>
+          <span class="map-scale" id="map-legend">Red = outage · Amber = warning · Pulsing = ongoing</span>
+        </div>
 
-      <div class="map-regions" id="map-regions" role="group" aria-label="Jump to region">
-        <button type="button" data-region="world" aria-pressed="true">World</button>
-        <button type="button" data-region="na" aria-pressed="false">North America</button>
-        <button type="button" data-region="eu" aria-pressed="false">Europe</button>
-        <button type="button" data-region="me" aria-pressed="false">Middle East</button>
-        <button type="button" data-region="ap" aria-pressed="false">Asia-Pacific</button>
-        <button type="button" data-region="sa" aria-pressed="false">South America</button>
-      </div>
+        <div class="map-regions" id="map-regions" role="group" aria-label="Jump to region">
+          <button type="button" data-region="world" aria-pressed="true">World</button>
+          <button type="button" data-region="na" aria-pressed="false">North America</button>
+          <button type="button" data-region="eu" aria-pressed="false">Europe</button>
+          <button type="button" data-region="me" aria-pressed="false">Middle East</button>
+          <button type="button" data-region="ap" aria-pressed="false">Asia-Pacific</button>
+          <button type="button" data-region="sa" aria-pressed="false">South America</button>
+        </div>
 
-      <div class="map-layout">
         <div class="map" id="map">
           <svg id="map-svg" viewBox="0 0 1000 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Interactive global outage map across all four sources">
             <g id="map-viewport">
@@ -75,75 +79,106 @@
             <button type="button" id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
             <button type="button" id="zoom-reset" title="Reset view" aria-label="Reset view">Reset</button>
           </div>
-          <div class="map-zoom-hint">Scroll to zoom · Drag to pan · Click a country for live Radar traffic</div>
+          <div class="map-zoom-hint">Scroll to zoom · Drag to pan · Click any country for live Radar traffic</div>
         </div>
 
-        <aside class="feed" aria-live="polite">
-          <div id="feed-panel">
-            <h3>Latest signals</h3>
-            <ol id="map-feed"></ol>
+        <div id="country-inspector" class="inspector-bar" aria-live="polite" hidden></div>
+
+        <div class="outage-table-head">
+          <h3>Outages &amp; signals</h3>
+          <span class="muted" id="outage-table-count"></span>
+        </div>
+        <div class="table-wrap outage-table-wrap">
+          <table id="outage-table"></table>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Global HTTP traffic &amp; outage timeline</h2>
+            <p class="hint" id="timeline-hint">Cloudflare Radar global traffic index paired with outage events from all four sources</p>
           </div>
-          <div id="country-inspector" class="inspector" hidden></div>
-        </aside>
-      </div>
-    </article>
+          <div class="legend">
+            <span><i class="c-radar"></i>Radar</span>
+            <span><i class="c-ioda"></i>IODA</span>
+            <span><i class="c-statuspage"></i>Status</span>
+            <span><i class="c-bluesky"></i>Bluesky</span>
+          </div>
+        </div>
+        <div class="chart" id="traffic-chart"></div>
+        <div class="timeline-bars" id="timeline-bars"></div>
+      </article>
 
-    <article class="card">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>Bluesky crowd pulse</h2>
+            <p class="hint" id="bluesky-hint">Live Jetstream — 15-minute distinct authors vs. 7-day rolling baseline</p>
+          </div>
+          <span class="muted" id="bluesky-rate"></span>
+        </div>
+        <div class="pulse-grid" id="bluesky-grid"></div>
+      </article>
+
+      <article class="card span-6">
+        <h2>Official status pages</h2>
+        <p class="hint" id="feeds-hint">Major cloud, CDN, developer, and AI status feeds</p>
+        <div class="status-grid" id="status-feeds"></div>
+      </article>
+
+      <article class="card span-6">
+        <h2>Watched ASNs</h2>
+        <p class="hint" id="asns-hint">US consumer/transit ISPs and global cloud &amp; CDN networks</p>
+        <div class="table-wrap"><table id="asn-table"></table></div>
+      </article>
+
+      <article class="card">
+        <h2>Correlated outage history</h2>
+        <p class="hint" id="history-hint">Active and resolved correlated incidents</p>
+        <div class="table-wrap"><table id="history-table"></table></div>
+      </article>
+    </section>
+  </div>
+
+  <div id="view-cves" hidden>
+    <div id="cve-banners"></div>
+
+    <section class="tiles" id="cve-tiles" aria-label="Exploited CVE metrics"></section>
+
+    <article class="card" id="cve-card">
       <div class="card-head">
         <div>
-          <h2>Global HTTP traffic &amp; outage timeline</h2>
-          <p class="hint" id="timeline-hint">Cloudflare Radar global traffic index paired with outage events from all four sources</p>
+          <h2>Known Exploited CVEs in the Wild</h2>
+          <p class="hint" id="cve-hint">CISA KEV catalog enriched with FIRST EPSS 30-day exploit probability and Cloudflare Radar CVSS scores · click any row for remediation &amp; CrowdSec links</p>
         </div>
-        <div class="legend">
-          <span><i class="c-radar"></i>Radar</span>
-          <span><i class="c-ioda"></i>IODA</span>
-          <span><i class="c-statuspage"></i>Status</span>
-          <span><i class="c-bluesky"></i>Bluesky</span>
+        <div class="map-head-right">
+          <div class="cve-sources" id="cve-sources"></div>
+          <button type="button" class="btn-subtle" id="cve-refresh" title="Refresh CVE catalog (5-minute server cooldown)">Refresh</button>
         </div>
       </div>
-      <div class="chart" id="traffic-chart"></div>
-      <div class="timeline-bars" id="timeline-bars"></div>
-    </article>
 
-    <article class="card">
-      <div class="card-head">
-        <div>
-          <h2>Bluesky crowd pulse</h2>
-          <p class="hint" id="bluesky-hint">Live Jetstream — 15-minute distinct authors vs. 7-day rolling baseline</p>
+      <div class="cve-controls">
+        <div class="map-filters cve-filter-pills" id="cve-filters" role="group" aria-label="Filter CVEs">
+          <button type="button" data-filter="all" aria-pressed="true">All recent</button>
+          <button type="button" data-filter="30d" aria-pressed="false">Added 30d</button>
+          <button type="button" data-filter="ransomware" aria-pressed="false">Ransomware</button>
+          <button type="button" data-filter="epss" aria-pressed="false">High EPSS &ge; 50%</button>
+          <button type="button" data-filter="critical" aria-pressed="false">Critical CVSS</button>
         </div>
-        <span class="muted" id="bluesky-rate"></span>
-      </div>
-      <div class="pulse-grid" id="bluesky-grid"></div>
-    </article>
-
-    <article class="card span-6">
-      <h2>Official status pages</h2>
-      <p class="hint" id="feeds-hint">Major cloud, CDN, developer, and AI status feeds</p>
-      <div class="status-grid" id="status-feeds"></div>
-    </article>
-
-    <article class="card span-6">
-      <h2>Watched ASNs</h2>
-      <p class="hint" id="asns-hint">US consumer/transit ISPs and global cloud &amp; CDN networks</p>
-      <div class="table-wrap"><table id="asn-table"></table></div>
-    </article>
-
-    <article class="card">
-      <div class="card-head">
-        <div>
-          <h2>Global Radar &amp; IODA telemetry</h2>
-          <p class="hint" id="telemetry-hint">Recent global events — Alerted items matched your Discord scope; Global items are display-only</p>
+        <div class="seg seg-sm" id="cve-sort" role="group" aria-label="Sort CVEs">
+          <button type="button" data-sort="date" aria-pressed="true">Newest KEV</button>
+          <button type="button" data-sort="epss" aria-pressed="false">Highest EPSS</button>
+          <button type="button" data-sort="cvss" aria-pressed="false">Highest CVSS</button>
         </div>
+        <span class="muted cve-count" id="cve-count"></span>
       </div>
-      <div class="table-wrap"><table id="telemetry-table"></table></div>
-    </article>
 
-    <article class="card">
-      <h2>Correlated outage history</h2>
-      <p class="hint" id="history-hint">Active and resolved correlated incidents</p>
-      <div class="table-wrap"><table id="history-table"></table></div>
+      <div class="table-wrap cve-table-wrap">
+        <table id="cve-table"></table>
+      </div>
     </article>
-  </section>
+  </div>
 </main>
 <div class="tip" id="tip" role="tooltip"></div>
 <script src="/app.js"></script>

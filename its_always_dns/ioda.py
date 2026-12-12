@@ -19,6 +19,14 @@ IODA_ALERTS_URL = "https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts"
 LOOKBACK_SECONDS = 3600
 MAX_DISPLAY_EVENTS = 150
 
+_IODA_TYPES: dict[str, str] = {"country": "Country", "region": "Region", "asn": "ASN"}
+_IODA_CAUSES: dict[str, str] = {
+    "bgp": "BGP routing drop",
+    "ping-slash24": "Active probing drop",
+    "merit-nt": "Darknet telescope drop",
+    "gtr": "Google transparency drop",
+}
+
 
 def _row_time(raw: Any, fallback: float) -> float:
     if isinstance(raw, (int, float)):
@@ -224,6 +232,8 @@ class IodaCollector:
             "id": f"ioda:{etype}:{code.upper()}:{datasource}",
             "source": self.name,
             "event_type": etype,
+            "outage_type": _IODA_TYPES.get(etype, etype.title()),
+            "cause": _IODA_CAUSES.get(datasource.lower(), f"{datasource} drop"),
             "level": level,
             "severity": "error" if level == "critical" else "warning",
             "ongoing": True,

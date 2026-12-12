@@ -10,6 +10,7 @@ from typing import Any
 from .bus import BusTool, Runtime, schema
 from .config import Config
 from .correlator import AUTHOR, Correlator
+from .cves import CveFeed
 from .findings import Finding
 from .models import Signal, SourceResult, infer_country
 from .notice import ICONS, Message, Outbox, Section
@@ -33,6 +34,7 @@ class Agent:
         collectors: list[Any],
         correlator: Correlator | None = None,
         runtime: Runtime | None = None,
+        cve_feed: CveFeed | None = None,
     ):
         self.cfg = cfg
         self.state = state
@@ -40,6 +42,7 @@ class Agent:
         self.collectors = collectors
         self.correlator = correlator or Correlator(cfg, state)
         self.runtime = runtime or Runtime("its-always-dns")
+        self.cve_feed = cve_feed or CveFeed(cfg)
         self.lock = threading.RLock()
         self._last_poll = 0.0
         self._next_flush_at = 0.0
@@ -428,6 +431,10 @@ class Agent:
                 "ioda": f"https://ioda.inetintel.cc.gatech.edu/country/{cc}",
             },
         }
+
+    def get_cves(self, force: bool = False, now: float | None = None) -> dict[str, Any]:
+        """Dashboard-only exploited CVE catalog (cached 1h, completely outside Agent.lock)."""
+        return self.cve_feed.get(now=now, force=force)
 
     def _record_runtime(self) -> None:
         findings = [Finding(k, v, "error") for k, v in self.state["problems"].items()]

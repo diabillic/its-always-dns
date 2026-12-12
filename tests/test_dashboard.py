@@ -40,7 +40,7 @@ def _make_agent(tmp_path):
         StaticCol("radar", SourceResult(
             "radar", True, signals=[],
             display={
-                "events": [{"id": "r1", "source": "radar", "event_type": "outage", "status": "ongoing", "severity": "error", "ongoing": True, "in_scope": False, "label": "DE", "summary": "Germany drop", "country": "DE", "asn": None, "started_at": now - 600, "ended_at": None, "url": "https://radar.cloudflare.com/outage-center"}],
+                "events": [{"id": "r1", "source": "radar", "event_type": "outage", "outage_type": "Nationwide", "cause": "Power outage", "status": "ongoing", "severity": "error", "ongoing": True, "in_scope": False, "label": "DE", "summary": "Germany drop", "country": "DE", "asn": None, "started_at": now - 600, "ended_at": None, "url": "https://radar.cloudflare.com/outage-center"}],
                 "traffic": {"24h": [{"t": now - 1800, "v": 0.92}, {"t": now - 900, "v": 1.0}], "7d": [{"t": now - 86400, "v": 0.88}]},
                 "top_locations": {
                     "US": {"name": "United States", "share": 43.5, "rank": 1},
@@ -50,7 +50,7 @@ def _make_agent(tmp_path):
         )),
         StaticCol("ioda", SourceResult(
             "ioda", True, signals=[],
-            display={"events": [{"id": "i1", "source": "ioda", "event_type": "country", "level": "critical", "severity": "error", "ongoing": True, "in_scope": True, "entity_type": "country", "code": "BR", "country": "BR", "asn": None, "label": "Brazil", "summary": "IODA critical country drop (bgp)", "datasource": "bgp", "started_at": now - 300, "ended_at": None, "url": "https://ioda.inetintel.cc.gatech.edu/country/BR"}]},
+            display={"events": [{"id": "i1", "source": "ioda", "event_type": "country", "outage_type": "Country", "cause": "BGP routing drop", "level": "critical", "severity": "error", "ongoing": True, "in_scope": True, "entity_type": "country", "code": "BR", "country": "BR", "asn": None, "label": "Brazil", "summary": "IODA critical country drop (bgp)", "datasource": "bgp", "started_at": now - 300, "ended_at": None, "url": "https://ioda.inetintel.cc.gatech.edu/country/BR"}]},
         )),
         StaticCol("bluesky", SourceResult(
             "bluesky", True, signals=[],
@@ -289,3 +289,68 @@ def test_dashboard_title_is_outage_map_and_agent_name_preserved(tmp_path):
     css = css_body.decode("utf-8")
     assert ".country:hover:not(.no-id)" not in css
     assert ".country:hover {" in css
+
+
+def test_dashboard_cves_endpoint_auth_refresh_and_map_outage_center_fields(tmp_path):
+    agent = _make_agent(tmp_path)
+    calls: list[bool] = []
+
+    class FakeCveFeed:
+        def get(self, now=None, force=False):
+            calls.append(bool(force))
+            return {
+                "generated_at": 5_000_000.0,
+                "cached_at": 5_000_000.0,
+                "stale": False,
+                "sources": {"cisa_kev": {"status": "ok", "error": ""}},
+                "kpis": {"total_kev": 1800, "added_30d": 12, "added_7d": 3, "ransomware_count": 400, "displayed_count": 1, "high_epss_count": 1, "critical_count": 1},
+                "cves": [{"id": "CVE-2026-10000", "vendor": "Acme", "product": "Edge", "title": "RCE", "epss": 0.91, "cvss_score": 9.8, "severity": "CRITICAL", "ransomware": True, "links": {"crowdsec": "https://app.crowdsec.net/cti/cve-explorer/CVE-2026-10000"}}],
+            }
+
+    agent.cve_feed = FakeCveFeed()
+
+    # Map points carry Outage Center type/cause/ended_at fields
+    st, _, mp_body = _request(agent, "/api/map?hours=24")
+    assert st == 200
+    pts = {p["id"]: p for p in json.loads(mp_body)["points"]}
+    assert pts["r1"]["outage_type"] == "Nationwide" and pts["r1"]["cause"] == "Power outage" and "ended_at" in pts["r1"]
+    assert pts["i1"]["outage_type"] == "Country" and pts["i1"]["cause"] == "BGP routing drop"
+    assert pts["sp:aws:aws-1"]["outage_type"] == "Service" and pts["sp:aws:aws-1"]["cause"] == "Official incident"
+
+    # /api/cves returns 200 + forwards ?refresh=1 as force=True
+    st, _, body = _request(agent, "/api/cves")
+    assert st == 200
+    payload = json.loads(body)
+    assert payload["kpis"]["total_kev"] == 1800 and payload["cves"][0]["id"] == "CVE-2026-10000"
+    assert calls == [False]
+
+    st, _, _ = _request(agent, "/api/cves?refresh=1")
+    assert st == 200 and calls == [False, True]
+
+    # Basic auth guards /api/cves
+    st, hdrs, _ = _request(agent, "/api/cves", password="secret-pass")
+    assert st == 401 and "Basic" in hdrs.get("WWW-Authenticate", "")
+    good_auth = "Basic " + base64.b64encode(b"bill:secret-pass").decode("ascii")
+    st, _, _ = _request(agent, "/api/cves", password="secret-pass", auth=good_auth)
+    assert st == 200
+
+
+def test_dashboard_html_has_view_switcher_outage_center_table_and_cves_view(tmp_path):
+    agent = _make_agent(tmp_path)
+    st, _, html_body = _request(agent, "/")
+    assert st == 200
+    html = html_body.decode("utf-8")
+    for marker in (
+        'id="view-switch"',
+        'data-view="outages"',
+        'data-view="cves"',
+        'id="view-outages"',
+        'id="view-cves"',
+        'id="outage-table"',
+        'id="cve-table"',
+        'id="cve-refresh"',
+    ):
+        assert marker in html, f"missing {marker} in index.html"
+    # Outage Center layout: table below the map, no duplicate bottom telemetry table
+    assert html.index('id="map-svg"') < html.index('id="outage-table"')
+    assert 'id="telemetry-table"' not in html
