@@ -205,3 +205,77 @@ def test_radar_non_dict_result_and_non_list_fields_handled_safely():
     res = RadarCollector(cfg, session=session).poll(now=1000.0)
     assert res.ok is True
     assert [s.target_key for s in res.signals] == ["svc:cloudflare"]
+
+
+def test_radar_display_captures_global_and_ended_events_without_alerting():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": [
+            # Unlisted tiny foreign ASN -> NOT in alert signals, MUST appear in display["events"]
+            {"uuid": "tiny-jp", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 399999, "name": "SmallJP"}, "locationDetails": {"code": "JP", "name": "Japan"}, "startDate": "2026-12-11T17:00:00Z", "endDate": None},
+        ]}}),
+        _resp(200, {"success": True, "result": {"annotations": [
+            # Ended global annotation -> NOT in alert signals, MUST appear in display["events"]
+            {"id": "ended-de", "description": "Ended outage in Germany", "startDate": "2026-12-10T10:00:00Z", "endDate": "2026-12-10T12:00:00Z", "asns": [], "locations": ["DE"], "outage": {"outageType": "NATIONWIDE", "outageCause": "POWER_OUTAGE"}},
+        ]}}),
+        # 24h + 7d HTTP timeseries
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": ["2026-12-11T17:00:00Z", "2026-12-11T18:00:00Z"], "values": ["0.91", "1.00"]}}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": ["2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"], "values": ["0.85", "0.95"]}}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    assert res.signals == []  # zero Discord alert signals!
+    events = {e["id"]: e for e in res.display["events"]}
+    assert "radar-anom:tiny-jp" in events and events["radar-anom:tiny-jp"]["in_scope"] is False
+    assert "radar-out:ended-de" in events and events["radar-out:ended-de"]["ongoing"] is False
+    assert len(res.display["traffic"]["24h"]) == 2
+    assert len(res.display["traffic"]["7d"]) == 2
+
+
+def test_radar_timeseries_failure_is_isolated_from_poll_ok():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": []}}),
+        _resp(200, {"success": True, "result": {"annotations": []}}),
+        _resp(500, {"success": False}),
+        _resp(500, {"success": False}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    assert res.display["traffic"] == {"24h": [], "7d": []}
+
+
+def test_radar_timeseries_skips_non_finite_values():
+    cfg = Config.from_env({"CLOUDFLARE_RADAR_TOKEN": "tok-test"})
+    session = MagicMock()
+    session.get.side_effect = [
+        _resp(200, {"success": True, "result": {"trafficAnomalies": []}}),
+        _resp(200, {"success": True, "result": {"annotations": []}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": ["2026-12-11T17:00:00Z", "2026-12-11T18:00:00Z", "2026-12-11T19:00:00Z"], "values": ["NaN", "Infinity", "0.95"]}}}),
+        _resp(200, {"success": True, "result": {"serie_0": {"timestamps": [], "values": []}}}),
+    ]
+    res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    assert len(res.display["traffic"]["24h"]) == 1
+    assert res.display["traffic"]["24h"][0]["v"] == 0.95
+
+
+def test_ioda_display_captures_global_non_us_alerts_without_alerting():
+    cfg = Config.from_env({})
+    session = MagicMock()
+    session.get.return_value = _resp(200, {
+        "data": [
+            # Non-US region critical -> NOT in alert signals, MUST appear in display["events"]
+            {"entity": {"type": "region", "code": "FR-IDF", "name": "Ile-de-France", "attrs": {"country_code": "FR"}}, "level": "critical", "datasource": "bgp", "time": 1797015500},
+            # Unlisted ASN warning -> NOT in alert signals, MUST appear in display["events"]
+            {"entity": {"type": "asn", "code": "399999", "name": "LocalISP"}, "level": "warning", "datasource": "ping-slash24", "time": 1797015500},
+        ]
+    })
+    res = IodaCollector(cfg, session=session).poll(now=1797015900.0)
+    assert res.ok is True
+    assert res.signals == []  # zero Discord alerts!
+    assert len(res.display["events"]) == 2
+    assert all(e["in_scope"] is False for e in res.display["events"])
+    assert any(e["country"] == "FR" for e in res.display["events"])

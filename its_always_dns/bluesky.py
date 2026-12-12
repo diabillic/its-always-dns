@@ -178,6 +178,8 @@ class BlueskyCollector:
         self._lock = threading.Lock()
         # Per-target deque of (timestamp, author_did, text) within sliding window
         self._events: dict[str, deque[tuple[float, str, str]]] = {r["target_key"]: deque() for r in DEFAULT_RULES}
+        # Rolling 1-minute frame buckets for live posts/min telemetry
+        self._minute_counts: dict[int, int] = {}
         self._posts_seen = 0
         self._connected_once = False
         self._last_frame_at = 0.0
@@ -198,6 +200,13 @@ class BlueskyCollector:
         now = time.time() if now is None else now
         self._posts_seen += 1
         self._last_frame_at = now
+        minute = int(now // 60)
+        with self._lock:
+            self._minute_counts[minute] = self._minute_counts.get(minute, 0) + 1
+            if len(self._minute_counts) > 15:
+                cutoff_m = minute - 10
+                for old_m in [m for m in self._minute_counts if m < cutoff_m]:
+                    del self._minute_counts[old_m]
         low = raw.lower()
         if not any(tok in low for tok in _PREFILTER):
             return 0
@@ -284,13 +293,26 @@ class BlueskyCollector:
                 except OSError:
                     pass
 
+    def live_stats(self, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        minute = int(now // 60)
+        with self._lock:
+            recent = [c for m, c in self._minute_counts.items() if minute - 5 <= m <= minute]
+            # Average over active buckets (up to 5 minutes)
+            ppm = round(sum(recent) / max(1, len(recent)), 1) if recent else 0.0
+        return {
+            "connected": self._connected_once and not self._last_error,
+            "posts_seen": self._posts_seen,
+            "posts_per_min": ppm,
+        }
+
     def poll(self, now: float | None = None) -> SourceResult:
         now = time.time() if now is None else now
         if not self._connected_once:
             err = self._last_error or "Bluesky Jetstream not connected yet"
-            return SourceResult(source=self.name, ok=False, error=err, items_checked=self._posts_seen)
+            return SourceResult(source=self.name, ok=False, error=err, items_checked=self._posts_seen, display=self.live_stats(now))
         if self._last_error and (now - self._last_frame_at) > max(120, self.cfg.poll_seconds):
-            return SourceResult(source=self.name, ok=False, error=self._last_error, items_checked=self._posts_seen)
+            return SourceResult(source=self.name, ok=False, error=self._last_error, items_checked=self._posts_seen, display=self.live_stats(now))
 
         baselines = self.state["baselines"]
         prior_polls = int(baselines.get("__polls__", 0))
@@ -299,6 +321,7 @@ class BlueskyCollector:
         prune_cutoff = now - BASELINE_RETENTION_SECONDS
 
         signals: list[Signal] = []
+        display_targets: list[dict[str, Any]] = []
         with self._lock:
             for rule in DEFAULT_RULES:
                 key = rule["target_key"]
@@ -319,11 +342,27 @@ class BlueskyCollector:
                 history.append([now, count])
                 baselines[key] = history
 
-                if prior_polls + 1 < self.cfg.bluesky_warmup_polls:
-                    continue
-
                 median = statistics.median(prior_counts) if prior_counts else 0.0
                 threshold = max(self.cfg.bluesky_min_authors, self.cfg.bluesky_spike_ratio * max(median, 2.0))
+                warmed = (prior_polls + 1) >= self.cfg.bluesky_warmup_polls
+                spiking = warmed and count >= threshold
+
+                # Downsample to <= 96 recent points for crisp sparklines
+                tail = history[-96:]
+                display_targets.append({
+                    "target_key": key,
+                    "label": rule["label"],
+                    "current_authors": count,
+                    "baseline_median": round(float(median), 1),
+                    "threshold": round(float(threshold), 1),
+                    "ratio": round(count / max(float(median), 1.0), 2),
+                    "spiking": spiking,
+                    "series": tail,
+                })
+
+                if not warmed:
+                    continue
+
                 if count >= threshold:
                     terms = extract_safe_terms(list(authors.values()))
                     term_note = f"; terms: {', '.join(terms)}" if terms else ""
@@ -345,4 +384,11 @@ class BlueskyCollector:
                     ))
 
         baselines["__polls__"] = prior_polls + 1
-        return SourceResult(source=self.name, ok=True, signals=signals, items_checked=self._posts_seen)
+        stats = self.live_stats(now)
+        stats.update({
+            "warmup_polls": prior_polls + 1,
+            "warmup_required": self.cfg.bluesky_warmup_polls,
+            "window_minutes": self.cfg.bluesky_window_minutes,
+            "targets": display_targets,
+        })
+        return SourceResult(source=self.name, ok=True, signals=signals, items_checked=self._posts_seen, display=stats)

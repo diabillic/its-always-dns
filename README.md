@@ -20,8 +20,16 @@ A lightweight, read-only Docker agent that detects emerging major internet, clou
 
 ```bash
 python -m its_always_dns check   # dry-run probe of all enabled collectors
-python -m its_always_dns         # start polling loop (and optional MCP bus)
+python -m its_always_dns         # start polling loop, web dashboard (:8080), and optional MCP bus (:8765)
 ```
+
+## Web Dashboard
+
+Serves a read-only outage dashboard on `DASHBOARD_PORT` (default `8080`, set `0` to disable) with:
+- Interactive global outage map across Cloudflare Radar, IODA v2, official status pages, and Bluesky spikes
+- Cloudflare Radar global HTTP traffic curve paired with multi-source outage timeline bars
+- Live Bluesky Jetstream crowd-pulse sparklines (15-min distinct authors vs. 7-day rolling baseline)
+- 19 official status page status tiles, 20 watched ASNs, global telemetry table, and 30-day incident history
 
 ## Configuration
 

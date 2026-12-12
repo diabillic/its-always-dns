@@ -39,6 +39,7 @@ jobs:
       AGENT_NAME: its-always-dns
       PRIORITY: ${{ vars.PRIORITY }}
       BUS_HOST_PORT: ${{ vars.BUS_HOST_PORT }}
+      DASHBOARD_HOST_PORT: ${{ vars.DASHBOARD_HOST_PORT }}
     steps:
       - uses: actions/checkout@v5
 
@@ -61,6 +62,8 @@ jobs:
           BLUESKY_WARMUP_POLLS: ${{ vars.BLUESKY_WARMUP_POLLS }}
           TIMEZONE: ${{ vars.TIMEZONE }}
           AGENT_BUS_PORT: ${{ vars.AGENT_BUS_PORT }}
+          DASHBOARD_PORT: ${{ vars.DASHBOARD_PORT }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           CLOUDFLARE_RADAR_TOKEN: ${{ secrets.CLOUDFLARE_RADAR_TOKEN }}
           NOTIFY_URLS: ${{ secrets.NOTIFY_URLS }}
           AGENT_BUS_TOKEN: ${{ secrets.AGENT_BUS_TOKEN }}
@@ -72,11 +75,12 @@ jobs:
           mkdir -p stage/context
           cp -r its_always_dns requirements.txt Dockerfile .dockerignore stage/context/
           (umask 077; : > stage/agent.env)
-          for v in ALERT_RELAY_URL ALERT_TOKEN POLL_SECONDS CLEAR_MINUTES COOLDOWN_MINUTES SOURCE_STALE_MINUTES FEED_STALE_HOURS STATUS_MIN_IMPACT STATUS_EXTRA_URLS STATUS_DISABLE WATCH_ASNS BLUESKY_WINDOW_MINUTES BLUESKY_MIN_AUTHORS BLUESKY_SPIKE_RATIO BLUESKY_WARMUP_POLLS TIMEZONE AGENT_BUS_PORT CLOUDFLARE_RADAR_TOKEN NOTIFY_URLS AGENT_BUS_TOKEN; do
+          for v in ALERT_RELAY_URL ALERT_TOKEN POLL_SECONDS CLEAR_MINUTES COOLDOWN_MINUTES SOURCE_STALE_MINUTES FEED_STALE_HOURS STATUS_MIN_IMPACT STATUS_EXTRA_URLS STATUS_DISABLE WATCH_ASNS BLUESKY_WINDOW_MINUTES BLUESKY_MIN_AUTHORS BLUESKY_SPIKE_RATIO BLUESKY_WARMUP_POLLS TIMEZONE AGENT_BUS_PORT DASHBOARD_PORT DASHBOARD_PASSWORD CLOUDFLARE_RADAR_TOKEN NOTIFY_URLS AGENT_BUS_TOKEN; do
             if [ -n "${!v}" ]; then printf '%s=%s\n' "$v" "${!v}" >> stage/agent.env; fi
           done
           publish=""
           [ -z "$BUS_HOST_PORT" ] || publish="$BUS_HOST_PORT:${AGENT_BUS_PORT:-8765}"
+          [ -z "$DASHBOARD_HOST_PORT" ] || publish="${publish:+$publish,}$DASHBOARD_HOST_PORT:${DASHBOARD_PORT:-8080}"
           printf 'REVISION=%s\nPUBLISH=%s\nPRIORITY=%s-priority\n' "$GITHUB_SHA" "$publish" "${PRIORITY:-high}" > stage/deploy.env
 
       - name: Ship, build and run

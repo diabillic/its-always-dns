@@ -127,3 +127,24 @@ def test_bluesky_reports_disconnected_stream_error(tmp_path):
     res = col.poll(now=10000.0)
     assert res.ok is False
     assert "Connection refused" in res.error
+
+
+def test_bluesky_display_includes_posts_per_min_and_sparklines(tmp_path):
+    cfg = Config.from_env({"BLUESKY_WARMUP_POLLS": "2", "BLUESKY_MIN_AUTHORS": "15"})
+    st = State(str(tmp_path / "state.json"))
+    now = 500000.0
+    st["baselines"]["__polls__"] = 5
+    st["baselines"]["svc:aws"] = [[now - 600, 2], [now - 300, 3]]
+    col = BlueskyCollector(cfg, st, start_stream=False)
+    col._connected_once = True
+    for i in range(10):
+        col.ingest_message(_jetstream_msg(f"did:plc:u{i}", now - 30, "hello world" if i < 6 else "aws outage down"), now=now)
+    res = col.poll(now=now)
+    disp = res.display
+    assert disp["connected"] is True
+    assert disp["posts_seen"] == 10
+    assert disp["posts_per_min"] > 0
+    by_key = {t["target_key"]: t for t in disp["targets"]}
+    assert by_key["svc:aws"]["current_authors"] == 4
+    assert by_key["svc:aws"]["baseline_median"] == 2.5
+    assert len(by_key["svc:aws"]["series"]) >= 3

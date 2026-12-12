@@ -64,6 +64,8 @@ class Config:
     notify_urls: list[str]
     bus_token: str
     bus_port: int
+    dashboard_port: int
+    dashboard_password: str
     state_path: str
     poll_seconds: int
     clear_minutes: int
@@ -98,6 +100,8 @@ class Config:
             notify_urls=_split(e.get("NOTIFY_URLS") or ""),
             bus_token=(e.get("AGENT_BUS_TOKEN") or "").strip(),
             bus_port=_int(e, "AGENT_BUS_PORT", 8765, minimum=0),
+            dashboard_port=_int(e, "DASHBOARD_PORT", 8080, minimum=0),
+            dashboard_password=(e.get("DASHBOARD_PASSWORD") or "").strip(),
             state_path=(e.get("STATE_PATH") or "/var/lib/its-always-dns/state.json").strip(),
             poll_seconds=_int(e, "POLL_SECONDS", 300, minimum=10),
             clear_minutes=_int(e, "CLEAR_MINUTES", 15, minimum=1),

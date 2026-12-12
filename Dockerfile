@@ -34,7 +34,7 @@ RUN echo "$REVISION" > REVISION
 
 USER its-always-dns
 VOLUME ["/var/lib/its-always-dns"]
-EXPOSE 8765
+EXPOSE 8765 8080
 HEALTHCHECK --interval=60s --timeout=15s --start-period=2m --retries=5 \
   CMD ["python", "-m", "its_always_dns.health"]
 CMD ["python", "-m", "its_always_dns"]

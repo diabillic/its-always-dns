@@ -181,3 +181,20 @@ def test_extra_urls_and_disable_config():
     col = StatusPagesCollector(cfg, session=MagicMock())
     slugs = [f["slug"] for f in col.watchlist()]
     assert slugs == ["github", "acme"]
+
+
+def test_status_pages_populates_display_feeds_with_latency_and_status():
+    cfg = Config.from_env({"STATUS_DISABLE": ",".join(f["slug"] for f in DEFAULT_FEEDS if f["slug"] not in ("cloudflare", "github"))})
+    session = MagicMock()
+    def fake_get(url, headers=None, timeout=15):
+        if "cloudflare" in url:
+            return _resp(200, json.dumps({"incidents": []}))
+        return _resp(200, json.dumps({"incidents": [{"id": "gh-1", "name": "Actions outage", "impact": "major", "shortlink": "https://gh.st/1"}]}))
+    session.get.side_effect = fake_get
+
+    res = StatusPagesCollector(cfg, session=session).poll(now=1000.0)
+    feeds = {f["slug"]: f for f in res.display["feeds"]}
+    assert feeds["cloudflare"]["status"] == "ok" and feeds["cloudflare"]["incidents"] == []
+    assert feeds["github"]["status"] == "outage" and len(feeds["github"]["incidents"]) == 1
+    assert isinstance(feeds["github"]["latency_ms"], int)
+    assert feeds["github"]["status_url"].startswith("https://")

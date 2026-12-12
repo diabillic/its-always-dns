@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 # Major US consumer/transit ISPs plus global cloud and CDN ASNs watched by Radar and IODA.
 DEFAULT_WATCH_ASNS: dict[int, str] = {
@@ -84,3 +85,4 @@ class SourceResult:
     feed_ok: list[str] = field(default_factory=list)
     disabled: bool = False
     items_checked: int = 0
+    display: dict[str, Any] = field(default_factory=dict)

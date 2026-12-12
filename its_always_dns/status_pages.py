@@ -10,6 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -243,6 +244,19 @@ def parse_slack(payload: Any, now: float) -> list[Signal]:
     return out
 
 
+def _human_status_url(feed_kind: str, feed_url: str) -> str:
+    if feed_kind == "aws":
+        return "https://health.aws.amazon.com/health/status"
+    if feed_kind == "azure_rss":
+        return "https://azure.status.microsoft/en-us/status"
+    if feed_kind == "gcp":
+        return "https://status.cloud.google.com/"
+    if feed_kind == "slack":
+        return "https://status.slack.com/"
+    parsed = urlparse(feed_url)
+    return f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else feed_url
+
+
 class StatusPagesCollector:
     name = "statuspage"
 
@@ -268,22 +282,37 @@ class StatusPagesCollector:
         signals: list[Signal] = []
         feed_errors: dict[str, str] = {}
         feed_ok: list[str] = []
+        display_feeds: list[dict[str, Any]] = []
 
         for feed in feeds:
             slug, label, kind, url = feed["slug"], feed["label"], feed["kind"], feed["url"]
+            status_url = _human_status_url(kind, url)
             headers = {"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/xml;q=0.9"}
             if url in self._etag:
                 headers["If-None-Match"] = self._etag[url]
             if url in self._last_modified:
                 headers["If-Modified-Since"] = self._last_modified[url]
+            t0 = time.monotonic()
             try:
                 resp = self.session.get(url, headers=headers, timeout=15)
+                latency_ms = round((time.monotonic() - t0) * 1000)
                 if resp.status_code == 304:
                     cached = self._cached_signals.get(slug, [])
                     for s in cached:
                         s.observed_at = now
                     signals.extend(cached)
                     feed_ok.append(slug)
+                    display_feeds.append({
+                        "slug": slug,
+                        "label": label,
+                        "kind": kind,
+                        "status": "outage" if cached else "ok",
+                        "status_url": status_url,
+                        "latency_ms": latency_ms,
+                        "checked_at": now,
+                        "error": "",
+                        "incidents": [{"id": s.external_id, "summary": s.summary, "url": s.url or status_url} for s in cached],
+                    })
                     continue
                 if resp.status_code >= 400:
                     raise ValueError(f"HTTP {resp.status_code}")
@@ -295,10 +324,33 @@ class StatusPagesCollector:
                 self._cached_signals[slug] = parsed
                 signals.extend(parsed)
                 feed_ok.append(slug)
+                display_feeds.append({
+                    "slug": slug,
+                    "label": label,
+                    "kind": kind,
+                    "status": "outage" if parsed else "ok",
+                    "status_url": status_url,
+                    "latency_ms": latency_ms,
+                    "checked_at": now,
+                    "error": "",
+                    "incidents": [{"id": s.external_id, "summary": s.summary, "url": s.url or status_url} for s in parsed],
+                })
             except Exception as exc:
+                latency_ms = round((time.monotonic() - t0) * 1000)
                 msg = f"{type(exc).__name__}: {exc}"
                 log.warning("Status feed %s failed: %s", slug, msg)
                 feed_errors[slug] = msg
+                display_feeds.append({
+                    "slug": slug,
+                    "label": label,
+                    "kind": kind,
+                    "status": "error",
+                    "status_url": status_url,
+                    "latency_ms": latency_ms,
+                    "checked_at": now,
+                    "error": msg,
+                    "incidents": [],
+                })
 
         total = len(feeds)
         bulk_failed = total > 0 and len(feed_errors) * 2 >= total
@@ -311,6 +363,7 @@ class StatusPagesCollector:
             feed_errors=feed_errors,
             feed_ok=feed_ok,
             items_checked=total,
+            display={"feeds": display_feeds},
         )
 
     def _parse_feed(self, slug: str, label: str, kind: str, resp: requests.Response, now: float) -> list[Signal]:

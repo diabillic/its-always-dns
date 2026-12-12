@@ -17,6 +17,7 @@ log = logging.getLogger("its_always_dns.ioda")
 
 IODA_ALERTS_URL = "https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts"
 LOOKBACK_SECONDS = 3600
+MAX_DISPLAY_EVENTS = 150
 
 
 def _row_time(raw: Any, fallback: float) -> float:
@@ -46,6 +47,24 @@ def _us_region_code(entity: dict[str, Any], code: str) -> str | None:
     return None
 
 
+def _entity_country(entity: dict[str, Any], etype: str, code: str) -> str:
+    upper = code.upper()
+    if etype == "country" and len(upper) == 2:
+        return upper
+    if etype == "region" and "-" in upper and len(upper.split("-", 1)[0]) == 2:
+        return upper.split("-", 1)[0]
+    attrs = entity.get("attrs") if isinstance(entity.get("attrs"), dict) else {}
+    cc = str(attrs.get("country_code") or entity.get("country") or "").strip().upper()
+    if len(cc) == 2:
+        return cc
+    fqid = str(attrs.get("fqid") or entity.get("fqid") or "").upper()
+    parts = fqid.split(".")
+    for i, part in enumerate(parts):
+        if len(part) == 2 and i >= 2 and part.isalpha() and part not in ("NA", "EU", "AS", "AF", "SA", "OC"):
+            return part
+    return ""
+
+
 class IodaCollector:
     name = "ioda"
 
@@ -70,7 +89,6 @@ class IodaCollector:
             if not isinstance(rows, list):
                 return SourceResult(source=self.name, ok=False, error="Invalid IODA v2 response shape")
 
-            # Keep latest alert per (entityType, entityCode, datasource) so a newer "normal" recovery clears an earlier alert.
             latest_by_series: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
             for row in rows:
                 if not isinstance(row, dict):
@@ -88,16 +106,22 @@ class IodaCollector:
                     latest_by_series[key] = (ts, row)
 
             seen_targets: dict[str, Signal] = {}
+            display_events: list[dict[str, Any]] = []
             for ts, row in latest_by_series.values():
                 sig = self._parse_alert(row, ts, now)
                 if sig and sig.target_key not in seen_targets:
                     seen_targets[sig.target_key] = sig
+                disp = self._build_display_event(row, ts, in_scope=sig is not None)
+                if disp:
+                    display_events.append(disp)
 
+            display_events.sort(key=lambda e: (0 if e["level"] == "critical" else 1, -(e["started_at"] or 0.0)))
             return SourceResult(
                 source=self.name,
                 ok=True,
                 signals=list(seen_targets.values()),
                 items_checked=len(rows),
+                display={"events": display_events[:MAX_DISPLAY_EVENTS]},
             )
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
@@ -175,3 +199,43 @@ class IodaCollector:
             )
 
         return None
+
+    def _build_display_event(self, row: dict[str, Any], alert_ts: float, in_scope: bool) -> dict[str, Any] | None:
+        level = str(row.get("level") or "").lower()
+        if level not in ("critical", "warning"):
+            return None
+        entity = row.get("entity") if isinstance(row.get("entity"), dict) else {}
+        etype = str(entity.get("type") or "").lower()
+        code = str(entity.get("code") or "").strip()
+        name = str(entity.get("name") or code).strip()
+        if not etype or not code:
+            return None
+        datasource = str(row.get("datasource") or "telemetry").strip()
+        country = _entity_country(entity, etype, code)
+        asn = None
+        label = name or code
+        if etype == "asn":
+            clean = code.upper().removeprefix("AS")
+            if clean.isdigit():
+                asn = int(clean)
+                _, label = canonical_asn_target(asn, self.cfg.watch_asns.get(asn) or name)
+        url_path = f"{etype}/{code}" if etype in ("country", "region", "asn") else ""
+        return {
+            "id": f"ioda:{etype}:{code.upper()}:{datasource}",
+            "source": self.name,
+            "event_type": etype,
+            "level": level,
+            "severity": "error" if level == "critical" else "warning",
+            "ongoing": True,
+            "in_scope": in_scope,
+            "entity_type": etype,
+            "code": code,
+            "country": country,
+            "asn": asn,
+            "label": label,
+            "summary": f"IODA {level} {etype} drop ({datasource})",
+            "datasource": datasource,
+            "started_at": alert_ts,
+            "ended_at": None,
+            "url": f"https://ioda.inetintel.cc.gatech.edu/{url_path}" if url_path else "https://ioda.inetintel.cc.gatech.edu/",
+        }

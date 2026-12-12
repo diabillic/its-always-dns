@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>It's always DNS — Outage Radar</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1><img src="/favicon.svg" alt=""> It's always DNS</h1>
+    <div class="status" id="status"></div>
+    <button class="theme" id="theme" type="button" title="Switch light/dark">Theme</button>
+  </header>
+
+  <div class="filters">
+    <div class="seg" id="range" role="group" aria-label="Time range">
+      <button type="button" data-hours="24" aria-pressed="true">24 hours</button>
+      <button type="button" data-hours="168" aria-pressed="false">7 days</button>
+      <button type="button" data-hours="720" aria-pressed="false">30 days</button>
+    </div>
+    <input type="search" id="search" placeholder="Filter services, ASNs, countries, summaries…" aria-label="Filter dashboard">
+    <span class="updated" id="updated"></span>
+  </div>
+
+  <div id="banners"></div>
+
+  <section class="tiles" id="tiles" aria-label="Summary metrics"></section>
+
+  <section class="grid" id="content">
+    <article class="card" id="map-card">
+      <div class="card-head">
+        <div>
+          <h2>Global outage map</h2>
+          <p class="hint" id="map-hint">Loading global signals…</p>
+        </div>
+        <span class="pill live ok" id="map-live" title="Refreshes automatically every 30 seconds"><span class="dot"></span>Live</span>
+      </div>
+      <div class="map-filters" id="map-filters" role="group" aria-label="Show sources on map">
+        <button type="button" data-src="radar" aria-pressed="true"><i class="c-radar"></i>Cloudflare Radar <b id="map-n-radar">0</b></button>
+        <button type="button" data-src="ioda" aria-pressed="true"><i class="c-ioda"></i>IODA v2 <b id="map-n-ioda">0</b></button>
+        <button type="button" data-src="statuspage" aria-pressed="true"><i class="c-statuspage"></i>Status pages <b id="map-n-statuspage">0</b></button>
+        <button type="button" data-src="bluesky" aria-pressed="true"><i class="c-bluesky"></i>Bluesky spikes <b id="map-n-bluesky">0</b></button>
+        <span class="map-scale">Pulsing = ongoing · Solid = ended</span>
+      </div>
+      <div class="map-layout">
+        <div class="map" id="map" role="img" aria-label="Global outage map across all four sources">
+          <canvas id="map-base"></canvas>
+          <canvas id="map-fx"></canvas>
+        </div>
+        <aside class="feed" aria-live="polite">
+          <h3>Latest signals</h3>
+          <ol id="map-feed"></ol>
+        </aside>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2>Global HTTP traffic &amp; outage timeline</h2>
+          <p class="hint" id="timeline-hint">Cloudflare Radar global traffic index paired with outage events from all four sources</p>
+        </div>
+        <div class="legend">
+          <span><i class="c-radar"></i>Radar</span>
+          <span><i class="c-ioda"></i>IODA</span>
+          <span><i class="c-statuspage"></i>Status</span>
+          <span><i class="c-bluesky"></i>Bluesky</span>
+        </div>
+      </div>
+      <div class="chart" id="traffic-chart"></div>
+      <div class="timeline-bars" id="timeline-bars"></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2>Bluesky crowd pulse</h2>
+          <p class="hint" id="bluesky-hint">Live Jetstream — 15-minute distinct authors vs. 7-day rolling baseline</p>
+        </div>
+        <span class="muted" id="bluesky-rate"></span>
+      </div>
+      <div class="pulse-grid" id="bluesky-grid"></div>
+    </article>
+
+    <article class="card span-6">
+      <h2>Official status pages</h2>
+      <p class="hint" id="feeds-hint">Major cloud, CDN, developer, and AI status feeds</p>
+      <div class="status-grid" id="status-feeds"></div>
+    </article>
+
+    <article class="card span-6">
+      <h2>Watched ASNs</h2>
+      <p class="hint" id="asns-hint">US consumer/transit ISPs and global cloud &amp; CDN networks</p>
+      <div class="table-wrap"><table id="asn-table"></table></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2>Global Radar &amp; IODA telemetry</h2>
+          <p class="hint" id="telemetry-hint">Recent global events — Alerted items matched your Discord scope; Global items are display-only</p>
+        </div>
+      </div>
+      <div class="table-wrap"><table id="telemetry-table"></table></div>
+    </article>
+
+    <article class="card">
+      <h2>Correlated outage history</h2>
+      <p class="hint" id="history-hint">Active and resolved correlated incidents</p>
+      <div class="table-wrap"><table id="history-table"></table></div>
+    </article>
+  </section>
+</main>
+<div class="tip" id="tip" role="tooltip"></div>
+<script src="/app.js"></script>
+</body>
+</html>

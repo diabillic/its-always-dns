@@ -19,6 +19,8 @@ log = logging.getLogger("its_always_dns")
 
 TICK = 5
 FLUSH_RETRY_SECONDS = 60
+DISPLAY_EVENTS_CAP = 500
+DISPLAY_RETENTION_SECONDS = 30 * 86400
 AVATAR = ICONS.format("cloudflare")
 
 
@@ -41,6 +43,9 @@ class Agent:
         self.lock = threading.RLock()
         self._last_poll = 0.0
         self._next_flush_at = 0.0
+        self._status_feeds: list[dict[str, Any]] = []
+        self._radar_traffic: dict[str, list[dict[str, float]]] = {"24h": [], "7d": []}
+        self._bluesky_display: dict[str, Any] = {}
 
     # --- Durable Discord outbox (survives Discord outages and container restarts) ---
 
@@ -127,6 +132,7 @@ class Agent:
             self._last_poll = now
             for col, res in results:
                 self._track_source(col, res, now)
+                self._record_display(res, now)
 
             baseline_only = not bool(self.state["meta"].get("initialized"))
             msg = self.correlator.process(
@@ -216,6 +222,97 @@ class Agent:
                 )
 
         entry["status"] = "degraded" if failing_feeds else "ok"
+
+    def _record_display(self, res: SourceResult, now: float) -> None:
+        disp = res.display if isinstance(res.display, dict) else {}
+        if not disp:
+            return
+        if res.source == "statuspage" and isinstance(disp.get("feeds"), list):
+            self._status_feeds = [dict(f) for f in disp["feeds"]]
+        elif res.source == "bluesky":
+            self._bluesky_display = dict(disp)
+        elif res.source == "radar" and isinstance(disp.get("traffic"), dict):
+            tr = disp["traffic"]
+            if tr.get("24h"):
+                self._radar_traffic["24h"] = list(tr["24h"])
+            if tr.get("7d"):
+                self._radar_traffic["7d"] = list(tr["7d"])
+
+        incoming = disp.get("events")
+        if res.ok and isinstance(incoming, list):
+            cutoff = now - DISPLAY_RETENTION_SECONDS
+            existing = self.state["meta"].get("display_events")
+            by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            if isinstance(existing, list):
+                for ev in existing:
+                    if isinstance(ev, dict) and (ev.get("started_at") or ev.get("seen_at") or 0.0) >= cutoff:
+                        by_key[(str(ev.get("source") or ""), str(ev.get("id") or ""))] = ev
+            # Mark prior ongoing IODA events as no longer ongoing if omitted from latest IODA poll
+            if res.source == "ioda":
+                fresh_ids = {str(e.get("id") or "") for e in incoming if isinstance(e, dict)}
+                for (src, eid), ev in by_key.items():
+                    if src == "ioda" and ev.get("ongoing") and eid not in fresh_ids:
+                        ev["ongoing"] = False
+                        ev["ended_at"] = ev.get("ended_at") or now
+            for ev in incoming:
+                if not isinstance(ev, dict) or not ev.get("id"):
+                    continue
+                item = dict(ev)
+                item["seen_at"] = now
+                by_key[(str(item.get("source") or res.source), str(item["id"]))] = item
+            merged = sorted(
+                by_key.values(),
+                key=lambda e: (e.get("started_at") or e.get("seen_at") or 0.0),
+                reverse=True,
+            )[:DISPLAY_EVENTS_CAP]
+            self.state["meta"]["display_events"] = merged
+
+    def dashboard_snapshot(self, hours: int = 24, now: float | None = None) -> dict[str, Any]:
+        """Thread-safe read-only snapshot for the web dashboard (zero network calls)."""
+        now = time.time() if now is None else now
+        span = max(1, min(int(hours), 720))
+        cutoff = now - span * 3600
+        bsky_live: dict[str, Any] = {}
+        for col in self.collectors:
+            if getattr(col, "name", "") == "bluesky" and hasattr(col, "live_stats"):
+                try:
+                    bsky_live = col.live_stats(now)
+                except Exception:
+                    bsky_live = {}
+        with self.lock:
+            raw_events = self.state["meta"].get("display_events")
+            events = [
+                dict(e) for e in (raw_events if isinstance(raw_events, list) else [])
+                if isinstance(e, dict) and (
+                    e.get("ongoing")
+                    or (e.get("ended_at") or e.get("started_at") or e.get("seen_at") or 0.0) >= cutoff
+                )
+            ]
+            bluesky = dict(self._bluesky_display)
+            bluesky.update(bsky_live)
+            return {
+                "generated_at": now,
+                "hours": span,
+                "agent": {
+                    "name": AUTHOR,
+                    "revision": self.runtime.revision or "dev",
+                    "started_at": self.runtime.started_at,
+                    "last_poll_at": self._last_poll or None,
+                    "poll_seconds": self.cfg.poll_seconds,
+                },
+                "sources": {k: dict(v) for k, v in self.state["sources"].items()},
+                "problems": dict(self.state["problems"]),
+                "active_outages": self.correlator.active_outages(),
+                "history": self.correlator.history(hours=span, now=now),
+                "status_feeds": [dict(f) for f in self._status_feeds],
+                "watch_asns": {str(k): v for k, v in sorted(self.cfg.watch_asns.items())},
+                "bluesky": bluesky,
+                "radar_traffic": {
+                    "24h": list(self._radar_traffic["24h"]),
+                    "7d": list(self._radar_traffic["7d"]),
+                },
+                "display_events": events,
+            }
 
     def _record_runtime(self) -> None:
         findings = [Finding(k, v, "error") for k, v in self.state["problems"].items()]

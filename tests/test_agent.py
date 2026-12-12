@@ -242,3 +242,75 @@ def test_flush_releases_lock_during_http_and_backs_off_retries(tmp_path):
     # 65 seconds later tick() retries once
     agent.tick(now=1065.0)
     assert ob.send.call_count == 2
+
+
+def test_display_events_deduplicate_and_cap_at_500_across_restarts(tmp_path):
+    state_file = str(tmp_path / "state.json")
+    cfg = Config.from_env({"STATE_PATH": state_file})
+    st = State(state_file)
+    st["meta"]["initialized"] = True
+    st.save()
+
+    now = 5_000_000.0
+    # 520 unique events on cycle 1 + 1 duplicate updated on cycle 2
+    batch1 = [
+        {"id": f"ev-{i}", "source": "ioda", "label": f"Net {i}", "summary": "drop", "started_at": now - (600 - i), "ongoing": True, "in_scope": False}
+        for i in range(520)
+    ]
+    batch2 = [
+        {"id": "ev-519", "source": "ioda", "label": "Net 519", "summary": "updated drop", "started_at": now - 81, "ongoing": True, "in_scope": False},
+    ]
+    col = FakeCollector("ioda", [
+        SourceResult("ioda", True, signals=[], display={"events": batch1}),
+        SourceResult("ioda", True, signals=[], display={"events": batch2}),
+    ])
+    agent = Agent(cfg, State(state_file), _outbox(True), [col])
+    agent.cycle(now=now)
+    agent.cycle(now=now + 300)
+
+    # Reload state from disk to verify persistence, dedupe, and 500 cap
+    reloaded = State(state_file)["meta"]["display_events"]
+    assert len(reloaded) == 500
+    ev519 = [e for e in reloaded if e["id"] == "ev-519"]
+    assert len(ev519) == 1 and ev519[0]["summary"] == "updated drop"
+
+
+def test_dashboard_snapshot_merges_all_four_sources_without_network(tmp_path):
+    cfg = Config.from_env({})
+    st = State(str(tmp_path / "state.json"))
+    st["meta"]["initialized"] = True
+    now = 5_000_000.0
+    cols = [
+        FakeCollector("statuspage", [SourceResult("statuspage", True, feed_ok=["cloudflare"], display={"feeds": [{"slug": "cloudflare", "label": "Cloudflare", "status": "ok", "incidents": []}]})]),
+        FakeCollector("radar", [SourceResult("radar", True, display={"events": [{"id": "r1", "source": "radar", "country": "DE", "label": "DE", "summary": "Drop", "started_at": now - 100, "ongoing": True, "in_scope": False}], "traffic": {"24h": [{"t": now - 900, "v": 1.0}], "7d": []}})]),
+        FakeCollector("ioda", [SourceResult("ioda", True, display={"events": [{"id": "i1", "source": "ioda", "country": "BR", "label": "Brazil", "summary": "Drop", "started_at": now - 200, "ongoing": True, "in_scope": True}]})]),
+        FakeCollector("bluesky", [SourceResult("bluesky", True, display={"connected": True, "posts_seen": 500, "posts_per_min": 42.0, "targets": [{"target_key": "svc:aws", "label": "AWS", "current_authors": 2, "baseline_median": 1.0, "threshold": 15.0, "ratio": 2.0, "spiking": False, "series": [[now, 2]]}]})]),
+    ]
+    agent = Agent(cfg, st, _outbox(True), cols)
+    agent.cycle(now=now)
+
+    snap = agent.dashboard_snapshot(hours=24, now=now)
+    assert len(snap["status_feeds"]) == 1
+    assert len(snap["radar_traffic"]["24h"]) == 1
+    assert snap["bluesky"]["posts_per_min"] == 42.0
+    assert {e["id"] for e in snap["display_events"]} == {"r1", "i1"}
+    assert "7922" in snap["watch_asns"]
+
+
+def test_empty_ioda_poll_clears_prior_ongoing_display_events(tmp_path):
+    cfg = Config.from_env({})
+    st = State(str(tmp_path / "state.json"))
+    st["meta"]["initialized"] = True
+    now = 5_000_000.0
+    col = FakeCollector("ioda", [
+        SourceResult("ioda", True, signals=[], display={"events": [
+            {"id": "ioda:country:BR:bgp", "source": "ioda", "label": "Brazil", "summary": "drop", "started_at": now - 100, "ongoing": True, "in_scope": False},
+        ]}),
+        SourceResult("ioda", True, signals=[], display={"events": []}),
+    ])
+    agent = Agent(cfg, st, _outbox(True), [col])
+    agent.cycle(now=now)
+    assert st["meta"]["display_events"][0]["ongoing"] is True
+    agent.cycle(now=now + 300)
+    assert st["meta"]["display_events"][0]["ongoing"] is False
+    assert st["meta"]["display_events"][0]["ended_at"] == now + 300

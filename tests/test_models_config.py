@@ -78,3 +78,14 @@ def test_signal_and_source_result_defaults():
     assert res.feed_errors == {}
     assert res.feed_ok == []
     assert res.disabled is False
+    assert res.display == {}
+
+
+def test_config_dashboard_defaults_and_override():
+    cfg_def = Config.from_env({})
+    assert cfg_def.dashboard_port == 8080
+    assert cfg_def.dashboard_password == ""
+    cfg_set = Config.from_env({"DASHBOARD_PORT": "9090", "DASHBOARD_PASSWORD": "secret"})
+    assert cfg_set.dashboard_port == 9090
+    assert cfg_set.dashboard_password == "secret"
+    assert Config.from_env({"DASHBOARD_PORT": "0"}).dashboard_port == 0

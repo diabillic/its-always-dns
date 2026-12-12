@@ -16,6 +16,7 @@ from .agent import AVATAR, Agent
 from .bluesky import BlueskyCollector
 from .bus import Approvals, Runtime, serve_mcp
 from .config import Config
+from .dashboard import serve_dashboard
 from .ioda import IodaCollector
 from .notice import Outbox
 from .radar import RadarCollector
@@ -78,11 +79,16 @@ def main() -> None:
         serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, agent.tools(), "its-always-dns", approvals)
         health.endpoint("agent bus", f"http://127.0.0.1:{cfg.bus_port}/health")
 
+    if cfg.dashboard_port:
+        serve_dashboard("0.0.0.0", cfg.dashboard_port, agent, password=cfg.dashboard_password)
+        health.endpoint("dashboard", f"http://127.0.0.1:{cfg.dashboard_port}/health")
+
     log.info(
-        "Starting It's always DNS: poll=%ds, radar=%s, bus=%s, asns=%d",
+        "Starting It's always DNS: poll=%ds, radar=%s, bus=%s, dashboard=%s, asns=%d",
         cfg.poll_seconds,
         "enabled" if cfg.radar_token else "disabled",
         bool(cfg.bus_token and cfg.bus_port),
+        cfg.dashboard_port or "disabled",
         len(cfg.watch_asns),
     )
     agent.run()
