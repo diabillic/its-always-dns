@@ -398,3 +398,23 @@ def test_country_detail_includes_us_isp_asn_bluesky_spikes_and_active_outages(tm
     us = agent.country_detail("US", hours=24, now=now)
     assert any(e["id"] == "bsky:asn:7922" for e in us["events"])
     assert any(a["target_key"] == "asn:7922" for a in us["active_outages"])
+
+
+def test_agent_silently_prunes_out_of_scope_non_us_incidents_on_startup(tmp_path):
+    state_file = str(tmp_path / "state.json")
+    st = State(state_file)
+    st["meta"]["initialized"] = True
+    st["incidents"].update({
+        "country:UA": {"target_key": "country:UA", "label": "Ukraine", "state": "confirmed", "opened_at": 1000.0},
+        "region:FR-IDF": {"target_key": "region:FR-IDF", "label": "Paris", "state": "confirmed", "opened_at": 1000.0},
+        "country:US": {"target_key": "country:US", "label": "United States", "state": "confirmed", "opened_at": 1000.0},
+        "svc:aws": {"target_key": "svc:aws", "label": "AWS", "state": "confirmed", "opened_at": 1000.0},
+    })
+    st.save()
+
+    ob = _outbox(True)
+    agent = Agent(Config.from_env({"STATE_PATH": state_file}), State(state_file), ob, [])
+    active_keys = {a["target_key"] for a in agent.correlator.active_outages()}
+    assert active_keys == {"country:US", "svc:aws"}
+    assert set(State(state_file)["incidents"]) == {"country:US", "svc:aws"}
+    ob.send.assert_not_called()

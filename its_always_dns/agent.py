@@ -50,6 +50,19 @@ class Agent:
         self._radar_traffic: dict[str, list[dict[str, float]]] = {"24h": [], "7d": []}
         self._radar_top_locations: dict[str, dict[str, Any]] = {}
         self._bluesky_display: dict[str, Any] = {}
+        self._prune_out_of_scope_incidents()
+
+    def _prune_out_of_scope_incidents(self) -> None:
+        incidents = self.state["incidents"]
+        stale_keys = [
+            k for k in list(incidents)
+            if (k.startswith("country:") and k != "country:US")
+            or (k.startswith("region:") and not k.startswith("region:US-"))
+        ]
+        if stale_keys:
+            for k in stale_keys:
+                incidents.pop(k, None)
+            self.state.save()
 
     # --- Durable Discord outbox (survives Discord outages and container restarts) ---
 
