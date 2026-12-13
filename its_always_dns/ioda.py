@@ -150,9 +150,9 @@ class IodaCollector:
         alert_hour = int(alert_ts) // 3600
 
         if etype == "country":
-            if level != "critical":
-                return None
             c = code.upper()
+            if level != "critical" or c != "US":
+                return None
             return Signal(
                 source=self.name,
                 target_key=f"country:{c}",

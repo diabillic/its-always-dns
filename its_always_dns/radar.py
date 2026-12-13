@@ -330,7 +330,7 @@ class RadarCollector:
         if not loc_code:
             return None, None
         loc_name = str((loc_details or {}).get("name") or loc_code).strip()
-        in_scope = loc_code == "US" or loc_code.startswith("US-") or len(loc_code) == 2
+        in_scope = loc_code == "US" or loc_code.startswith("US-")
         target_key = f"region:{loc_code}" if "-" in loc_code else f"country:{loc_code}"
         summary = f"Cloudflare Radar traffic anomaly in {loc_name} ({status.lower()})"
         url = f"https://radar.cloudflare.com/{loc_code.lower()}"
@@ -420,7 +420,7 @@ class RadarCollector:
             return sigs, disps
 
         for code in locations:
-            in_scope = code == "US" or code.startswith("US-") or outage_type == "NATIONWIDE"
+            in_scope = code == "US" or code.startswith("US-")
             country = code.split("-", 1)[0] if len(code.split("-", 1)[0]) == 2 else ""
             target_key = f"region:{code}" if "-" in code else f"country:{code}"
             disps.append({

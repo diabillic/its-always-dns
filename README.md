@@ -6,7 +6,7 @@ A lightweight, read-only Docker agent that detects emerging major internet, clou
 
 1. **Official status page feeds** — Polls curated major cloud, CDN, identity, developer, and AI status feeds (Atlassian Statuspage v2 JSON, Google Cloud incidents JSON, Azure RSS, and AWS public events), filtering to `major` and `critical` incidents by default.
 2. **Cloudflare Radar API** *(optional)* — Queries active traffic anomalies (`UNVERIFIED` -> early warning, `VERIFIED` -> confirmed) and ongoing outage annotations using a free `Account -> Radar -> Read` token. Disabled cleanly when `CLOUDFLARE_RADAR_TOKEN` is unset.
-3. **Georgia Tech IODA v2 API** — Keyless macro-internet outage alerts across global nationwide drops, US regional drops, and watched US ISP / global cloud & CDN ASNs.
+3. **Georgia Tech IODA v2 API** — Keyless macro-internet outage alerts across US nationwide/regional drops and watched US ISP / global cloud & CDN ASNs (non-US events remain display-only on the dashboard map).
 4. **Bluesky Jetstream firehose** — Keyless real-time stream filtering public posts for outage spikes across distinct authors over a rolling 7-day baseline, using a strict technical-term allowlist (no raw usernames, URLs, or verbatim posts).
 
 ## Correlation & Noise Control

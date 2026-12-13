@@ -99,8 +99,10 @@ def test_radar_scope_mutually_exclusive_asn_vs_location():
                     {"uuid": "tiny-us", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 399999, "name": "TinyTown Fiber"}, "locationDetails": {"code": "US", "name": "United States"}, "endDate": None},
                     # Watched cloud ASN -> maps to svc:cloudflare
                     {"uuid": "cf", "status": "VERIFIED", "type": "AS", "asnDetails": {"asn": 13335, "name": "Cloudflare"}, "endDate": None},
-                    # Location-scoped country anomaly abroad -> nationwide, must match
+                    # Non-US country anomaly abroad -> display-only (no Discord alert signal)
                     {"uuid": "de-nat", "status": "VERIFIED", "type": "LOCATION", "locationDetails": {"code": "DE", "name": "Germany"}, "endDate": None},
+                    # US state anomaly -> alerts
+                    {"uuid": "us-ny", "status": "VERIFIED", "type": "LOCATION", "locationDetails": {"code": "US-NY", "name": "New York"}, "endDate": None},
                 ]
             },
         }),
@@ -110,15 +112,21 @@ def test_radar_scope_mutually_exclusive_asn_vs_location():
                 "annotations": [
                     # Unlisted US municipal ASN outage -> must NOT match location=US rule
                     {"id": "muni-us", "description": "Tiny muni ISP", "asns": [399998], "locations": ["US"], "endDate": None, "outage": {"outageType": "NETWORK"}},
-                    # Global nationwide blackout with no ASNs -> matches
+                    # Non-US nationwide blackout -> display-only (no Discord alert signal)
                     {"id": "fr-nat", "description": "Nationwide outage in France", "asns": [], "locations": ["FR"], "endDate": None, "outage": {"outageType": "NATIONWIDE"}},
+                    # US nationwide outage -> alerts
+                    {"id": "us-nat", "description": "US nationwide outage", "asns": [], "locations": ["US"], "endDate": None, "outage": {"outageType": "NATIONWIDE"}},
                 ]
             },
         }),
     ]
     res = RadarCollector(cfg, session=session).poll(now=1797015900.0)
     targets = {s.target_key for s in res.signals}
-    assert targets == {"svc:cloudflare", "country:DE", "country:FR"}
+    assert targets == {"svc:cloudflare", "region:US-NY", "country:US"}
+    # Non-US countries still appear on the map as display-only (in_scope=False)
+    by_id = {e["id"]: e for e in res.display["events"]}
+    assert by_id["radar-anom:de-nat"]["in_scope"] is False
+    assert by_id["radar-out:fr-nat"]["in_scope"] is False
 
 
 def test_radar_401_pauses_future_polls():
@@ -150,9 +158,11 @@ def test_ioda_scope_country_region_asn_and_canonical_mapping():
     session = MagicMock()
     session.get.return_value = _resp(200, {
         "data": [
-            # Country critical anywhere -> matches
+            # Non-US country critical -> display-only (no Discord alert signal)
             {"entity": {"type": "country", "code": "BR", "name": "Brazil"}, "level": "critical", "datasource": "bgp", "time": 1797015500, "value": 10, "historyValue": 100},
-            # Country normal/warning -> ignored (only nationwide critical)
+            # US country critical -> matches
+            {"entity": {"type": "country", "code": "US", "name": "United States"}, "level": "critical", "datasource": "bgp", "time": 1797015500, "value": 10, "historyValue": 100},
+            # Country normal/warning -> ignored
             {"entity": {"type": "country", "code": "ES", "name": "Spain"}, "level": "normal", "datasource": "bgp", "time": 1797015500},
             # US region critical -> matches
             {"entity": {"type": "region", "code": "US-CA", "name": "California"}, "level": "critical", "datasource": "ping-slash24", "time": 1797015500},
@@ -167,8 +177,10 @@ def test_ioda_scope_country_region_asn_and_canonical_mapping():
     res = IodaCollector(cfg, session=session).poll(now=1797015900.0)
     assert res.ok is True
     by_target = {s.target_key: s for s in res.signals}
-    assert set(by_target) == {"country:BR", "region:US-CA", "svc:aws"}
+    assert set(by_target) == {"country:US", "region:US-CA", "svc:aws"}
     assert all(s.kind == "confirmed" and s.source == "ioda" for s in res.signals)
+    br_disp = [e for e in res.display["events"] if e["country"] == "BR"]
+    assert len(br_disp) == 1 and br_disp[0]["in_scope"] is False
 
 
 def test_ioda_numeric_us_region_and_normal_recovery_transition():
